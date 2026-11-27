@@ -1,0 +1,351 @@
+import { Platform } from "react-native";
+import type { RpcOutput } from "@getpaseo/plugin";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { notesRpc, workspaceStatusRpc, type Note } from "../shared/notes";
+import { captureSource } from "./locator";
+import { markdownFromSelection, recoverSelectionMarkdown } from "./markdown-source";
+import { newId, saveChange } from "./store";
+
+interface Rect { left: number; right: number; top: number; bottom: number; width: number; height: number }
+interface NodeLike { nodeType: number; parentElement: ElementLike | null }
+interface EventLike { target: NodeLike | null; preventDefault(): void; stopPropagation(): void }
+interface ElementLike extends NodeLike {
+  style: { setProperty(name: string, value: string, priority?: string): void };
+  readonly offsetWidth: number;
+  readonly offsetHeight: number;
+  textContent: string | null;
+  parentElement: ElementLike | null;
+  closest(selector: string): ElementLike | null;
+  matches(selector: string): boolean;
+  querySelectorAll(selector: string): ArrayLike<ElementLike>;
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  getClientRects(): ArrayLike<Rect>;
+  getBoundingClientRect(): Rect;
+  attachShadow(init: { mode: "open" }): ShadowLike;
+  appendChild(node: ElementLike): void;
+  contains(node: NodeLike | null): boolean;
+  addEventListener(type: string, listener: (event: EventLike) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (event: EventLike) => void, capture?: boolean): void;
+  dispatchEvent(event: CopyEventLike): boolean;
+  remove(): void;
+}
+interface ShadowLike { innerHTML: string; querySelector(selector: string): ElementLike | null }
+interface CopyEventLike { defaultPrevented: boolean }
+interface TransferLike { getData(type: string): string }
+interface DragTransferLike { effectAllowed: string; dropEffect: string; setData(type: string, value: string): void }
+interface DragEventLike extends EventLike { relatedTarget: NodeLike | null; dataTransfer: DragTransferLike | null }
+declare const DataTransfer: { new(): TransferLike };
+declare const ClipboardEvent: { new(type: string, options: { bubbles: boolean; cancelable: boolean; clipboardData: TransferLike }): CopyEventLike };
+interface RangeLike { startContainer: NodeLike; endContainer: NodeLike; getClientRects(): ArrayLike<Rect>; getBoundingClientRect(): Rect }
+interface SelectionLike { isCollapsed: boolean; rangeCount: number; toString(): string; getRangeAt(index: number): RangeLike }
+declare const document: {
+  body: ElementLike;
+  createElement(tag: string): ElementLike;
+  addEventListener(type: string, listener: (event: EventLike) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (event: EventLike) => void, capture?: boolean): void;
+};
+declare const window: {
+  getSelection(): SelectionLike | null;
+  getComputedStyle(element: ElementLike): { color: string; backgroundColor: string; fontFamily: string };
+  innerWidth: number;
+  innerHeight: number;
+  setTimeout(callback: () => void, delay: number): number;
+  clearTimeout(id: number): void;
+  matchMedia?(query: string): { matches: boolean };
+  addEventListener(type: string, listener: (event: EventLike) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (event: EventLike) => void, capture?: boolean): void;
+};
+
+const CHAT = '[data-testid="agent-chat-scroll"]';
+const PANE = '[data-testid^="workspace-pane-"]';
+const TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
+const TAB_PREFIX = "workspace-tab-agent_";
+
+export function supportsHover(): boolean {
+  return Platform.OS === "web" && typeof window !== "undefined" && !!window.matchMedia?.("(hover: hover) and (pointer: fine)").matches;
+}
+
+export function makeNoteDraggable(node: unknown): void {
+  if (Platform.OS !== "web" || !node) return;
+  const target = node as ElementLike;
+  target.setAttribute("draggable", "true");
+  target.style.setProperty("cursor", "grab");
+}
+
+export function installNoteTreeDrag(node: unknown, callbacks: {
+  start(id: string): boolean;
+  canDrop(folderId: string | null): boolean;
+  hover(folderId: string | null | undefined): void;
+  drop(folderId: string | null): void;
+  end(): void;
+}): () => void {
+  if (Platform.OS !== "web" || !node) return () => {};
+  const root = node as ElementLike;
+  const notePrefix = "notes-note-", folderPrefix = "notes-folder-";
+  let dragging = false, source: ElementLike | null = null;
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    source?.removeEventListener("dragend", end); source = null;
+    callbacks.hover(undefined); callbacks.end();
+  };
+  const targetFolder = (event: EventLike): { node: ElementLike; id: string | null } | null => {
+    const target = event.target && element(event.target)?.closest(`[data-testid^="${folderPrefix}"], [data-testid="notes-drop-root"]`);
+    if (!target || !root.contains(target)) return null;
+    const id = target.getAttribute("data-testid") ?? "";
+    return { node: target, id: id === "notes-drop-root" ? null : id.slice(folderPrefix.length) };
+  };
+  const start = (event: EventLike) => {
+    const target = event.target && element(event.target)?.closest(`[data-testid^="${notePrefix}"]`);
+    const id = target?.getAttribute("data-testid")?.slice(notePrefix.length);
+    if (!target || !root.contains(target) || !id || !callbacks.start(id)) { event.preventDefault(); return; }
+    dragging = true;
+    source = target; source.addEventListener("dragend", end);
+    const transfer = (event as DragEventLike).dataTransfer;
+    if (transfer) { transfer.effectAllowed = "move"; transfer.setData("application/x-paseo-note", id); }
+  };
+  const over = (event: EventLike) => {
+    if (!dragging) return;
+    const target = targetFolder(event);
+    if (!target || !callbacks.canDrop(target.id)) { callbacks.hover(undefined); return; }
+    event.preventDefault();
+    const transfer = (event as DragEventLike).dataTransfer;
+    if (transfer) transfer.dropEffect = "move";
+    callbacks.hover(target.id);
+  };
+  const leave = (event: EventLike) => {
+    if (!dragging) return;
+    const target = targetFolder(event);
+    if (target && !target.node.contains((event as DragEventLike).relatedTarget)) callbacks.hover(undefined);
+  };
+  const drop = (event: EventLike) => {
+    if (!dragging) return;
+    const target = targetFolder(event);
+    if (!target || !callbacks.canDrop(target.id)) return;
+    event.preventDefault(); event.stopPropagation();
+    callbacks.drop(target.id);
+    end();
+  };
+  for (const [name, handler] of [["dragstart", start], ["dragenter", over], ["dragover", over], ["dragleave", leave], ["drop", drop], ["dragend", end]] as const) root.addEventListener(name, handler);
+  return () => {
+    for (const [name, handler] of [["dragstart", start], ["dragenter", over], ["dragover", over], ["dragleave", leave], ["drop", drop], ["dragend", end]] as const) root.removeEventListener(name, handler);
+    end();
+  };
+}
+
+function element(node: NodeLike): ElementLike | null {
+  return node.nodeType === 1 ? node as ElementLike : node.parentElement;
+}
+
+function agentForChat(chat: ElementLike): string | null {
+  if (!chat.getClientRects().length) return null;
+  for (let current = chat.parentElement; current; current = current.parentElement) {
+    const tabs = Array.from(current.querySelectorAll(TAB)).filter((tab) => tab.getClientRects().length > 0);
+    if (tabs.length > 1) return null;
+    if (tabs.length === 1) {
+      const id = tabs[0].getAttribute("data-testid") ?? "";
+      return id.startsWith(TAB_PREFIX) ? id.slice(TAB_PREFIX.length) || null : null;
+    }
+    if (current.matches(PANE)) return null;
+  }
+  return null;
+}
+
+function selectionMarkdown(target: ElementLike, plain: string): string {
+  if (typeof ClipboardEvent === "undefined" || typeof DataTransfer === "undefined") return plain;
+  try {
+    const clipboard = new DataTransfer();
+    const event = new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: clipboard });
+    target.dispatchEvent(event);
+    const markdown = event.defaultPrevented ? clipboard.getData("text/plain") : "";
+    const match = markdownFromSelection(markdown, plain);
+    return match.status === "match" ? match.markdown : plain;
+  } catch {
+    return plain;
+  }
+}
+
+type Capture = { text: string; markdown: string; agentId: string; rect: Rect; anchor: ElementLike; source: NonNullable<Note["source"]> };
+function selection(): Capture | null {
+  const selected = window.getSelection();
+  if (!selected || selected.isCollapsed || selected.rangeCount !== 1) return null;
+  const text = selected.toString();
+  if (!text.trim()) return null;
+  const range = selected.getRangeAt(0);
+  const start = element(range.startContainer);
+  const end = element(range.endContainer);
+  const chat = start?.closest(CHAT);
+  if (!start || !chat || end?.closest(CHAT) !== chat) return null;
+  const agentId = agentForChat(chat);
+  const rects = Array.from(range.getClientRects()).filter((item) => item.width || item.height);
+  const rect = rects.length ? rects[rects.length - 1] : range.getBoundingClientRect();
+  return agentId && (rect.width || rect.height) ? { text, markdown: selectionMarkdown(start, text), agentId, rect, anchor: start, source: captureSource(range as unknown as Range, text) } : null;
+}
+
+type Rgba = [number, number, number, number];
+function parseColor(value: string): Rgba | null {
+  const match = value.match(/rgba?\(([^)]+)\)/);
+  if (!match) return null;
+  const parts = match[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+  return parts.length < 3 || parts.some(Number.isNaN) ? null : [parts[0], parts[1], parts[2], parts[3] ?? 1];
+}
+const css = ([r, g, b]: Rgba, alpha = 1) => `rgba(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)}, ${alpha})`;
+const mix = (a: Rgba, b: Rgba, amount: number): Rgba => [a[0] + (b[0] - a[0]) * amount, a[1] + (b[1] - a[1]) * amount, a[2] + (b[2] - a[2]) * amount, 1];
+const luminance = ([r, g, b]: Rgba) => (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+
+function applyPalette(host: ElementLike, anchor: ElementLike): void {
+  const style = window.getComputedStyle(anchor);
+  const candidate: Rgba = parseColor(style.color) ?? [220, 220, 220, 1];
+  let background: Rgba | null = null;
+  for (let node: ElementLike | null = anchor; node && !background; node = node.parentElement) {
+    const color = parseColor(window.getComputedStyle(node).backgroundColor);
+    if (color && color[3] > 0.95) background = color;
+  }
+  background ??= luminance(candidate) > 0.5 ? [24, 24, 27, 1] : [250, 250, 250, 1];
+  const relativeLuminance = ([r, g, b]: Rgba): number => {
+    const linear = (channel: number) => { const value = Math.round(channel) / 255; return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4; };
+    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+  };
+  const contrast = (a: Rgba, b: Rgba) => { const first = relativeLuminance(a), second = relativeLuminance(b); return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05); };
+  const black: Rgba = [0, 0, 0, 1], white: Rgba = [255, 255, 255, 1];
+  const neutral = (surface: Rgba) => contrast(black, surface) >= contrast(white, surface) ? black : white;
+  let foreground = candidate[3] > 0.95 && contrast(candidate, background) >= 4.5 ? candidate : neutral(background);
+  const dark = luminance(background) < 0.5;
+  let surface = mix(background, foreground, dark ? 0.07 : 0.025);
+  if (contrast(foreground, surface) < 4.5) {
+    foreground = neutral(background);
+    surface = mix(background, foreground, dark ? 0.07 : 0.025);
+    if (contrast(foreground, surface) < 4.5) surface = background;
+  }
+  for (const [name, value] of [
+    ["--pq-fg", css(foreground)], ["--pq-scheme", neutral(surface) === white ? "dark" : "light"],
+    ["--pq-border", css(foreground, dark ? 0.16 : 0.14)], ["--pq-hover", css(foreground, 0.09)],
+    ["--pq-bg", css(surface)], ["--pq-shadow", dark ? "0 12px 32px rgba(0, 0, 0, 0.5)" : "0 12px 32px rgba(0, 0, 0, 0.16)"],
+    ["--pq-font", style.fontFamily || "system-ui, sans-serif"],
+  ]) host.style.setProperty(name, value);
+}
+
+const SELECTION_STYLE = `
+:host{all:initial}*{box-sizing:border-box}
+.panel{font-family:var(--pq-font);font-size:13px;line-height:18px;color:var(--pq-fg);background:var(--pq-bg);color-scheme:var(--pq-scheme);border:1px solid var(--pq-border);border-radius:10px;box-shadow:var(--pq-shadow);user-select:none;-webkit-user-select:none}
+.bar{display:flex;align-items:center;gap:2px;padding:3px;max-width:calc(100vw - 16px)}
+button{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;min-width:0;margin:0;padding:5px 9px;border:0;border-radius:7px;background:transparent;color:inherit;font:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+button:hover:not(:disabled){background:var(--pq-hover)}button:focus-visible{outline:2px solid var(--pq-fg);outline-offset:1px}
+`;
+
+async function saveSelection(client: PluginClientContext, capture: Capture): Promise<boolean> {
+  const handle = client.paseo.agents.ref(capture.agentId);
+  const agent = handle.current() ?? (await handle.refresh())?.agent;
+  if (!agent) throw new Error("找不到选文所属的对话，未保存笔记。");
+  let markdown = capture.markdown;
+  let formatUnknown = false;
+  if (markdown === capture.text) {
+    try {
+      const recovered = handle.timeline ? await recoverSelectionMarkdown(handle.timeline, capture.text) : null;
+      if (recovered !== null) markdown = recovered;
+      else formatUnknown = true;
+    } catch {
+      formatUnknown = true;
+    }
+  }
+  const workspaceId = agent.workspaceId ?? null;
+  let workspace: Awaited<ReturnType<ReturnType<typeof client.paseo.workspaces.ref>["refresh"]>> = null;
+  let archivedWorkspace: RpcOutput<typeof workspaceStatusRpc>["entries"][number] | null = null;
+  try { workspace = workspaceId ? await client.paseo.workspaces.ref(workspaceId).refresh() : null; } catch { /* 保留已知来源编号 */ }
+  if (workspaceId && !workspace) {
+    try { archivedWorkspace = (await client.rpc(workspaceStatusRpc, { ids: [workspaceId] })).entries[0] ?? null; } catch { /* 无法读取时保留未知 */ }
+  }
+  const projectId = workspace?.projectId ?? archivedWorkspace?.projectId ?? null;
+  let projectName = workspace?.projectDisplayName ?? "";
+  if (projectId && !projectName) {
+    try { const project = (await client.paseo.projects.list()).projects.find((item) => item.projectId === projectId); projectName = project?.projectCustomName?.trim() || project?.projectDisplayName || ""; } catch { /* 无法读取时保留未知 */ }
+  }
+  const origin = { workspaceId, workspaceName: workspace?.title ?? workspace?.name ?? archivedWorkspace?.workspaceName ?? workspaceId ?? "", projectId, projectName };
+  const now = new Date().toISOString();
+  const title = capture.text.trim().split(/\r?\n/).find((line) => line.trim())?.trim().slice(0, 80) || "对话笔记";
+  const note: Note = {
+    id: newId(), title, content: markdown, original: markdown, source: capture.source, origin, folderId: null, tags: [],
+    agentId: capture.agentId, agentTitle: agent.title ?? "对话",
+    workspaceId: origin.workspaceId, workspaceName: origin.workspaceName,
+    projectId: origin.projectId, projectName: origin.projectName,
+    createdAt: now, updatedAt: now,
+  };
+  await saveChange(() => client.rpc(notesRpc.read, {}), (values) => client.rpc(notesRpc.write, values), { kind: "create", note });
+  return formatUnknown;
+}
+
+export function installSelectionButton(client: PluginClientContext): () => void {
+  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
+  const host = document.createElement("div");
+  host.setAttribute("data-paseo-notes-selection", "");
+  for (const [key, value] of [["position", "fixed"], ["top", "0"], ["left", "0"], ["z-index", "2147483000"], ["display", "none"], ["margin", "0"], ["padding", "0"]]) host.style.setProperty(key, value, "important");
+  const shadow = host.attachShadow({ mode: "open" });
+  shadow.innerHTML = `<style>${SELECTION_STYLE}</style><div class="panel"><div class="bar" role="toolbar"><button type="button" aria-label="将选中内容添加到笔记">添加到笔记</button></div></div>`;
+  const panel = shadow.querySelector(".panel")!;
+  const button = shadow.querySelector("button")!;
+  document.body.appendChild(host);
+  let current: Capture | null = null;
+  let timer = 0;
+  let pending = false;
+  const hide = () => { current = null; host.style.setProperty("display", "none", "important"); };
+  const show = () => {
+    if (pending) return;
+    current = selection();
+    if (!current) { hide(); return; }
+    applyPalette(host, current.anchor);
+    button.textContent = "添加到笔记"; button.setAttribute("title", "");
+    host.style.setProperty("display", "block", "important");
+    const width = panel.offsetWidth, height = panel.offsetHeight, gap = 8;
+    const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), Math.max(min, max));
+    const left = clamp(current.rect.left + current.rect.width / 2 - width / 2, gap, window.innerWidth - width - gap);
+    const above = current.rect.top - height - gap, below = current.rect.bottom + gap;
+    const top = below + height <= window.innerHeight - gap || above < gap ? below : above;
+    host.style.setProperty("left", `${Math.round(left)}px`, "important");
+    host.style.setProperty("top", `${Math.round(clamp(top, gap, window.innerHeight - height - gap))}px`, "important");
+  };
+  const schedule = () => { window.clearTimeout(timer); timer = window.setTimeout(show, 10); };
+  const down = (event: EventLike) => {
+    if (host.contains(event.target)) event.preventDefault();
+    else if (!pending) hide();
+  };
+  const click = (event: EventLike) => {
+    event.preventDefault(); event.stopPropagation();
+    if (!current || pending) return;
+    pending = true;
+    button.textContent = "正在保存…";
+    void saveSelection(client, current).then((formatUnknown) => {
+      button.textContent = formatUnknown ? "✓ 已保存（格式未识别）" : "✓ 已添加到笔记";
+      timer = window.setTimeout(() => { pending = false; hide(); }, 1300);
+    }, (error: unknown) => {
+      pending = false;
+      button.textContent = `保存失败：${error instanceof Error ? error.message : String(error)}`;
+      button.setAttribute("title", button.textContent);
+    });
+  };
+  const up = (event: EventLike) => { if (!host.contains(event.target)) schedule(); };
+  const key = () => schedule();
+  const move = () => { if (!pending) hide(); };
+  const selectionChange = () => { if (!pending && window.getSelection()?.isCollapsed !== false) hide(); };
+  const preserve = (event: EventLike) => event.preventDefault();
+  button.addEventListener("mousedown", preserve);
+  button.addEventListener("click", click);
+  document.addEventListener("pointerdown", down, true);
+  document.addEventListener("pointerup", up, true);
+  document.addEventListener("keyup", key, true);
+  document.addEventListener("selectionchange", selectionChange);
+  window.addEventListener("scroll", move, true);
+  window.addEventListener("resize", move);
+  return () => {
+    window.clearTimeout(timer);
+    button.removeEventListener("mousedown", preserve);
+    button.removeEventListener("click", click);
+    document.removeEventListener("pointerdown", down, true);
+    document.removeEventListener("pointerup", up, true);
+    document.removeEventListener("keyup", key, true);
+    document.removeEventListener("selectionchange", selectionChange);
+    window.removeEventListener("scroll", move, true);
+    window.removeEventListener("resize", move);
+    host.remove();
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "id": "paseo-notes",
+  "name": "笔记",
+  "description": "保存对话选文和手动笔记，按项目和工作区查找。",
+  "requirements": { "paseo": ">=0.16.2" }
+}
