@@ -27,6 +27,9 @@ export const noteSchema = categorizedNoteSchema.extend({
 export const folderSchema = z.object({ id: z.string().min(1), name: z.string().trim().min(1).max(100), parentId: z.string().min(1).nullable() });
 export type Note = z.infer<typeof noteSchema>;
 export type Folder = z.infer<typeof folderSchema>;
+export const NOTE_CODE_PREFIX = "paseo-note:";
+export const noteCode = (id: string): string => `${NOTE_CODE_PREFIX}${encodeURIComponent(id)}`;
+
 export const notesSchema = z.preprocess((value) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0 ? { notes: [], folders: [] } : value, z.object({ notes: z.array(noteSchema), folders: z.array(folderSchema) }));
 export type Notes = z.infer<typeof notesSchema>;
 export function migrateNotes(values: unknown, fromVersion: number): Notes {

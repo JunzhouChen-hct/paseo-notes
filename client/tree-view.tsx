@@ -1,10 +1,10 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useEffect, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Modal, Pressable, Text, View, useWindowDimensions, type PressableProps } from "react-native";
 import type { Folder, Note } from "../shared/notes";
 import { IconButton, InlineIcon } from "./icon-button";
 import type { FolderNode } from "./tree";
-import { installNoteTreeDrag, makeNoteDraggable, supportsHover } from "./web";
+import { installNoteContextMenu, installNoteTreeDrag, makeNoteDraggable, NOTE_ROW_PREFIX, supportsHover } from "./web";
 
 type Props = {
   theme: PluginScreenProps["theme"];
@@ -18,19 +18,24 @@ type Props = {
   onDragEnd(): void;
   onToggle(id: string): void;
   onOpen(note: Note): void;
+  onCopyCode(id: string): void;
+  onDeleteNote(id: string): void;
   onNewNote(folder: Folder): void;
   onCreate(folder: Folder): void;
   onRename(folder: Folder): void;
   onDelete(folder: Folder): void;
 };
 
-export function NoteTree({ theme, tree, collapsed, selectedId, dragging, onDragStart, onCanDrop, onDrop, onDragEnd, onToggle, onOpen, onNewNote, onCreate, onRename, onDelete }: Props) {
+export function NoteTree({ theme, tree, collapsed, selectedId, dragging, onDragStart, onCanDrop, onDrop, onDragEnd, onToggle, onOpen, onCopyCode, onDeleteNote, onNewNote, onCreate, onRename, onDelete }: Props) {
   const c = theme.colors;
+  const { width, height } = useWindowDimensions();
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
   const [hoveredNote, setHoveredNote] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null | undefined>(undefined);
   const root = useRef<View>(null);
+  useEffect(() => installNoteContextMenu(root.current, (id, x, y) => setMenu({ id, x, y })), []);
   const dragCallbacks = useRef({ start: onDragStart, canDrop: onCanDrop, hover: setDropTarget, drop: onDrop, end: onDragEnd });
   dragCallbacks.current = { start: onDragStart, canDrop: onCanDrop, hover: setDropTarget, drop: onDrop, end: onDragEnd };
   useEffect(() => installNoteTreeDrag(root.current, {
@@ -41,7 +46,7 @@ export function NoteTree({ theme, tree, collapsed, selectedId, dragging, onDragS
     end: () => dragCallbacks.current.end(),
   }), []);
   const canHover = supportsHover();
-  const noteRow = (note: Note, depth: number) => <Pressable key={note.id} ref={makeNoteDraggable} testID={`notes-note-${note.id}`} accessibilityRole="button" accessibilityLabel={`打开笔记 ${note.title}`} accessibilityState={{ selected: selectedId === note.id }} onHoverIn={() => setHoveredNote(note.id)} onHoverOut={() => setHoveredNote(null)} onPress={() => onOpen(note)} style={({ pressed }) => ({ minHeight: 36, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: depth * 20 + 28, paddingRight: 8, borderRadius: 6, backgroundColor: pressed || selectedId === note.id || hoveredNote === note.id ? c.surface1 : "transparent", opacity: dragging?.id === note.id ? 0.65 : 1 })}>
+  const noteRow = (note: Note, depth: number) => <Pressable key={note.id} ref={makeNoteDraggable} testID={`${NOTE_ROW_PREFIX}${note.id}`} accessibilityRole="button" accessibilityLabel={`打开笔记 ${note.title}`} accessibilityState={{ selected: selectedId === note.id }} onHoverIn={() => setHoveredNote(note.id)} onHoverOut={() => setHoveredNote(null)} onPress={() => onOpen(note)} style={({ pressed }) => ({ minHeight: 36, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: depth * 20 + 28, paddingRight: 8, borderRadius: 6, backgroundColor: pressed || selectedId === note.id || hoveredNote === note.id ? c.surface1 : "transparent", opacity: dragging?.id === note.id ? 0.65 : 1 })}>
     <InlineIcon name="FileText" size={15} box={18} color={c.foregroundMuted} /><Text numberOfLines={1} style={{ includeFontPadding: false, flex: 1, minWidth: 0, fontSize: 14, lineHeight: 20, color: c.foreground }}>{note.title}</Text>
   </Pressable>;
   const folderRow = (node: FolderNode, depth: number): React.ReactNode => {
@@ -62,8 +67,27 @@ export function NoteTree({ theme, tree, collapsed, selectedId, dragging, onDragS
       {expanded ? <>{node.folders.map((child) => folderRow(child, depth + 1))}{node.notes.map((note) => noteRow(note, depth + 1))}</> : null}
     </View>;
   };
+  const closeMenu = () => setMenu(null);
+  const menuWidth = 160;
+  const menuRowHeight = 38;
+  const menuHeight = menuRowHeight * 2 + 2;
+  const menuInset = 8;
+  const menuItemStyle: PressableProps["style"] = ({ pressed }) => ({ minHeight: menuRowHeight, flexDirection: "row", gap: 8, alignItems: "center", paddingHorizontal: 10, backgroundColor: pressed ? c.surface2 : c.surface1 });
   return <View ref={root} testID="notes-tree" style={{ gap: 2 }}>
     {tree.folders.map((folder) => folderRow(folder, 0))}{tree.notes.map((note) => noteRow(note, 0))}
     {dragging?.folderId ? <View testID="notes-drop-root" accessibilityLabel="拖到这里移至未分类" style={{ minHeight: 38, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, borderRadius: 6, borderWidth: 1, borderStyle: "dashed", borderColor: dropTarget === null ? c.accent : c.border, backgroundColor: dropTarget === null ? c.surface1 : "transparent" }}><InlineIcon name="FolderInput" size={16} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 14 }}>拖到这里移至未分类</Text></View> : null}
+    {menu ? <Modal transparent visible onRequestClose={closeMenu}>
+      <View style={{ flex: 1 }}>
+        <Pressable accessibilityLabel="关闭笔记菜单" onPress={closeMenu} style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }} />
+        <View accessibilityRole="menu" style={{ position: "absolute", left: Math.max(menuInset, Math.min(menu.x, width - menuWidth - menuInset)), top: Math.max(menuInset, Math.min(menu.y, height - menuHeight - menuInset)), width: menuWidth, borderWidth: 1, borderColor: c.border, borderRadius: 8, backgroundColor: c.surface1, overflow: "hidden" }}>
+          <Pressable accessibilityRole="menuitem" onPress={() => { closeMenu(); onCopyCode(menu.id); }} style={menuItemStyle}>
+            <InlineIcon name="Copy" size={15} color={c.foregroundMuted} /><Text style={{ color: c.foreground }}>复制笔记编码</Text>
+          </Pressable>
+          <Pressable accessibilityRole="menuitem" accessibilityLabel="删除笔记" onPress={() => { closeMenu(); onDeleteNote(menu.id); }} style={menuItemStyle}>
+            <InlineIcon name="Trash2" size={15} color={c.statusDanger} /><Text style={{ color: c.statusDanger }}>删除笔记</Text>
+          </Pressable>
+        </View>
+      </View>
+    </Modal> : null}
   </View>;
 }

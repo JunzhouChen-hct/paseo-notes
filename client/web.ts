@@ -9,6 +9,7 @@ import { newId, saveChange } from "./store";
 interface Rect { left: number; right: number; top: number; bottom: number; width: number; height: number }
 interface NodeLike { nodeType: number; parentElement: ElementLike | null }
 interface EventLike { target: NodeLike | null; preventDefault(): void; stopPropagation(): void }
+interface ContextMenuEventLike extends EventLike { clientX: number; clientY: number }
 interface ElementLike extends NodeLike {
   style: { setProperty(name: string, value: string, priority?: string): void };
   readonly offsetWidth: number;
@@ -61,6 +62,7 @@ const CHAT = '[data-testid="agent-chat-scroll"]';
 const PANE = '[data-testid^="workspace-pane-"]';
 const TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
 const TAB_PREFIX = "workspace-tab-agent_";
+export const NOTE_ROW_PREFIX = "notes-note-";
 
 export function supportsHover(): boolean {
   return Platform.OS === "web" && typeof window !== "undefined" && !!window.matchMedia?.("(hover: hover) and (pointer: fine)").matches;
@@ -73,6 +75,22 @@ export function makeNoteDraggable(node: unknown): void {
   target.style.setProperty("cursor", "grab");
 }
 
+export function installNoteContextMenu(node: unknown, open: (id: string, x: number, y: number) => void): () => void {
+  if (Platform.OS !== "web" || !node) return () => {};
+  const root = node as ElementLike;
+  const contextMenu = (event: EventLike) => {
+    const row = event.target && element(event.target)?.closest(`[data-testid^="${NOTE_ROW_PREFIX}"]`);
+    const id = row?.getAttribute("data-testid")?.slice(NOTE_ROW_PREFIX.length);
+    if (!row || !root.contains(row) || !id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const { clientX, clientY } = event as ContextMenuEventLike;
+    open(id, clientX, clientY);
+  };
+  root.addEventListener("contextmenu", contextMenu);
+  return () => root.removeEventListener("contextmenu", contextMenu);
+}
+
 export function installNoteTreeDrag(node: unknown, callbacks: {
   start(id: string): boolean;
   canDrop(folderId: string | null): boolean;
@@ -82,7 +100,7 @@ export function installNoteTreeDrag(node: unknown, callbacks: {
 }): () => void {
   if (Platform.OS !== "web" || !node) return () => {};
   const root = node as ElementLike;
-  const notePrefix = "notes-note-", folderPrefix = "notes-folder-";
+  const folderPrefix = "notes-folder-";
   let dragging = false, source: ElementLike | null = null;
   const end = () => {
     if (!dragging) return;
@@ -97,8 +115,8 @@ export function installNoteTreeDrag(node: unknown, callbacks: {
     return { node: target, id: id === "notes-drop-root" ? null : id.slice(folderPrefix.length) };
   };
   const start = (event: EventLike) => {
-    const target = event.target && element(event.target)?.closest(`[data-testid^="${notePrefix}"]`);
-    const id = target?.getAttribute("data-testid")?.slice(notePrefix.length);
+    const target = event.target && element(event.target)?.closest(`[data-testid^="${NOTE_ROW_PREFIX}"]`);
+    const id = target?.getAttribute("data-testid")?.slice(NOTE_ROW_PREFIX.length);
     if (!target || !root.contains(target) || !id || !callbacks.start(id)) { event.preventDefault(); return; }
     dragging = true;
     source = target; source.addEventListener("dragend", end);
