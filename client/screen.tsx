@@ -10,12 +10,14 @@ import { NoteFilters, type Project, type Workspace } from "./filters";
 import { FolderPicker } from "./folder-picker";
 import { ActionButton, IconButton, InlineIcon } from "./icon-button";
 import { openNoteSource } from "./locator";
+import { MarkdownEditor } from "./markdown-editor";
 import { NoteMarkdown } from "./note-markdown";
 import { recoverSelectionMarkdown } from "./markdown-source";
 import { newId, saveChange } from "./store";
 import { canonicalTag, TagEditor } from "./tag-editor";
 import { buildNoteTree, folderPath } from "./tree";
 import { NoteTree, type NoteMenuAction } from "./tree-view";
+import type { MarkdownTask } from "../shared/markdown-tasks";
 
 type Catalog = { projects: Project[]; workspaces: Workspace[] };
 type Draft = { title: string; content: string; projectId: string | null; workspaceId: string | null; folderId: string | null; tags: string[] };
@@ -121,10 +123,11 @@ function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }
   const [folderError, setFolderError] = useState("");
   const [folderToDelete, setFolderToDelete] = useState<Folder | null>(null);
   const [saving, setSaving] = useState(false);
+  const savingTask = useRef(false);
   const [error, setError] = useState("");
   const [noteToDelete, setNoteToDelete] = useState<Note | null>(null);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [previewDraft, setPreviewDraft] = useState(false);
+  const [draftEditor, setDraftEditor] = useState<"source" | "rendered">("rendered");
   const [originalPreview, setOriginalPreview] = useState<{ id: string; markdown: string } | null>(null);
   const [originalLoading, setOriginalLoading] = useState(false);
   const originalTicket = useRef(0);
@@ -174,6 +177,15 @@ function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }
     } catch { toast.error("无法访问剪贴板，可在笔记详情中选中编码复制。"); }
   };
   const change = async (operation: NoteChange) => saveChange(() => read({}), write, operation);
+  const toggleTask = async (note: Note, task: MarkdownTask) => {
+    if (saving || savingTask.current) return;
+    savingTask.current = true;
+    setSaving(true); setError("");
+    try {
+      await change({ kind: "task.set", id: note.id, previousContent: note.content, offset: task.offset, checked: !task.checked, at: new Date().toISOString() });
+    } catch (cause) { setError(errorText(cause)); }
+    finally { savingTask.current = false; setSaving(false); }
+  };
   const startDrag = (id: string): boolean => {
     const note = areaNotes.find((item) => item.id === id);
     if (!note || saving) return false;
@@ -192,7 +204,7 @@ function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }
     finally { setSaving(false); }
   };
   const startNew = (folderId: string | null) => {
-    setError(""); setNoteToDelete(null); setPreviewDraft(false);
+    setError(""); setNoteToDelete(null); setDraftEditor("rendered");
     setTagInput("");
     const workspaceId = workspaceFilters.length === 1 ? workspaceFilters[0] : null;
     const workspace = catalog.workspaces.find((item) => item.id === workspaceId);
@@ -202,7 +214,7 @@ function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }
   const startEdit = (note: Note) => {
     if (saving) return;
     originalTicket.current++; setOriginalLoading(false);
-    setError(""); setPrevious(note); setPreviewDraft(false); setTagInput("");
+    setError(""); setPrevious(note); setDraftEditor("rendered"); setTagInput("");
     setDraft({ title: note.title, content: note.content, projectId: note.projectId, workspaceId: note.workspaceId, folderId: note.folderId, tags: note.tags });
     setMode("edit");
   };
@@ -372,7 +384,8 @@ function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }
           <View style={{ height: 1, backgroundColor: c.border }} />
           <View style={{ gap: 8 }}>
             <Text style={muted}>{showOriginal ? "保存时的原始选文" : "笔记内容"}{showOriginal && originalLoading ? "（正在查找原文格式…）" : ""}</Text>
-            <NoteMarkdown allowAddToChat={inExplorer} value={(showOriginal ? (originalPreview?.id === selected.id ? originalPreview.markdown : selected.original) : selected.content) || ""} agentId={selected.agentId} workspaceId={selected.origin?.workspaceId ?? selected.workspaceId} style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }} />
+            <NoteMarkdown allowAddToChat={inExplorer} value={(showOriginal ? (originalPreview?.id === selected.id ? originalPreview.markdown : selected.original) : selected.content) || ""} agentId={selected.agentId} workspaceId={selected.origin?.workspaceId ?? selected.workspaceId} style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}
+              tasks={!showOriginal && !trashArea ? { colors: c, disabled: saving, toggle: (task) => void toggleTask(selected, task) } : undefined} />
           </View>
         </>}
       </> : null}
@@ -383,8 +396,15 @@ function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }
           <TextInput accessibilityLabel="笔记名称" value={draft.title} onChangeText={(title) => setDraft((value) => ({ ...value, title }))} placeholder="给笔记起个名字" placeholderTextColor={c.foregroundMuted} maxLength={200} style={field} />
         </View>
         <View style={{ gap: 8, flexGrow: 1 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}><Text style={muted}>内容（支持 Markdown）</Text>{action(previewDraft ? "继续编辑" : "预览", () => setPreviewDraft(!previewDraft))}</View>
-          {previewDraft ? <NoteMarkdown allowAddToChat={inExplorer} accessibilityLabel="笔记内容预览" value={draft.content} agentId={mode === "edit" ? previous?.agentId ?? null : null} workspaceId={mode === "edit" ? previous?.origin?.workspaceId ?? draft.workspaceId : draft.workspaceId} style={{ padding: 14, borderRadius: 8, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, minHeight: compact ? 180 : 260, flexGrow: 1 }} /> : <TextInput accessibilityLabel="笔记内容" value={draft.content} onChangeText={(content) => setDraft((value) => ({ ...value, content }))} placeholder="输入 Markdown 或普通文本" placeholderTextColor={c.foregroundMuted} multiline textAlignVertical="top" style={[field, { minHeight: compact ? 180 : 260, flexGrow: 1 }]} />}
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <Text style={muted}>内容</Text>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              {action("源码", () => setDraftEditor("source"), draftEditor === "source", saving)}
+              {action("渲染", () => setDraftEditor("rendered"), draftEditor === "rendered", saving)}
+            </View>
+          </View>
+          {draftEditor === "rendered" ? <MarkdownEditor theme={theme} value={draft.content} onChange={(content) => setDraft((value) => ({ ...value, content }))} minHeight={compact ? 180 : 260} disabled={saving} />
+            : <TextInput accessibilityLabel="笔记内容" value={draft.content} onChangeText={(content) => setDraft((value) => ({ ...value, content }))} placeholder="输入 Markdown 或普通文本" placeholderTextColor={c.foregroundMuted} multiline editable={!saving} textAlignVertical="top" style={[field, { minHeight: compact ? 180 : 260, flexGrow: 1, fontFamily: "monospace" }]} />}
         </View>
         <View style={{ gap: 8, zIndex: 20 }}>
           <Text style={muted}>关联项目和工作区</Text>

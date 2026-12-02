@@ -1,6 +1,14 @@
 import { Platform } from "react-native";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { syntaxTree } from "@codemirror/language";
+import { Compartment, EditorSelection, EditorState, StateEffect, StateField } from "@codemirror/state";
+import { Decoration, EditorView, keymap, placeholder, WidgetType, type DecorationSet } from "@codemirror/view";
+import katex from "katex";
 import type { RpcOutput } from "@getpaseo/plugin";
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginScreenProps } from "@getpaseo/plugin/client";
+import { formulaAt, markdownMath, noteMarkdownParser, type MarkdownFormula } from "../shared/markdown-math";
+import { taskMarkerOffset } from "../shared/markdown-tasks";
 import { notesRpc, workspaceStatusRpc, type Note } from "../shared/notes";
 import { captureSource } from "./locator";
 import { markdownFromSelection, recoverSelectionMarkdown } from "./markdown-source";
@@ -65,6 +73,351 @@ const TAB_PREFIX = "workspace-tab-agent_";
 export const NOTE_ROW_PREFIX = "notes-note-";
 export const NOTE_SELECTION_ROOT = "notes-explorer-markdown";
 const NOTE_MARKDOWN = `[data-testid="${NOTE_SELECTION_ROOT}"]`;
+
+type MarkdownBlockFormat = "bullet-list" | "ordered-list" | "task" | { heading: 1 | 2 | 3 | 4 | 5 | 6 };
+export type MarkdownFormat = "bold" | "italic" | MarkdownBlockFormat;
+type MarkdownEditorColors = PluginScreenProps["theme"]["colors"];
+
+class TaskCheckbox extends WidgetType {
+  constructor(readonly offset: number, readonly checked: boolean, readonly disabled: boolean) { super(); }
+
+  eq(other: TaskCheckbox): boolean { return this.offset === other.offset && this.checked === other.checked && this.disabled === other.disabled; }
+
+  toDOM(view: EditorView): HTMLElement {
+    const input = view.dom.ownerDocument.createElement("input");
+    input.type = "checkbox";
+    input.checked = this.checked;
+    input.disabled = this.disabled;
+    input.setAttribute("aria-label", this.checked ? "取消勾选任务" : "勾选任务");
+    input.addEventListener("change", () => {
+      if (!view.state.readOnly && /^\[[ xX]\]$/.test(view.state.doc.sliceString(this.offset - 1, this.offset + 2))) {
+        view.dispatch({ changes: { from: this.offset, to: this.offset + 1, insert: input.checked ? "x" : " " } });
+      }
+    });
+    return input;
+  }
+}
+
+const bullet = new class extends WidgetType {
+  toDOM(view: EditorView): HTMLElement {
+    const span = view.dom.ownerDocument.createElement("span");
+    span.textContent = "•";
+    span.setAttribute("aria-hidden", "true");
+    return span;
+  }
+}();
+
+function renderFormula(node: HTMLElement, { tex, display }: MarkdownFormula, raw: string): void {
+  try {
+    node.innerHTML = katex.renderToString(tex, { displayMode: display, output: "mathml", trust: false, strict: "ignore" });
+  } catch {
+    node.textContent = raw;
+  }
+}
+
+export function prepareMarkdownMath(source: string): { markdown: string; formulas: Map<string, MarkdownFormula & { raw: string }> } | null {
+  if (Platform.OS !== "web" || (!source.includes("$") && !source.includes("\\") && !/\bmath\b/i.test(source))) return null;
+  let prefix = "https://paseo-notes.invalid/math/";
+  while (source.includes(prefix)) prefix += "_/";
+  const formulas = new Map<string, MarkdownFormula & { raw: string }>();
+  let markdown = "", offset = 0;
+  noteMarkdownParser.parse(source).iterate({ enter: ({ node }) => {
+    if (node.name === "Link" || node.name === "Image") return false;
+    const formula = formulaAt(node, source);
+    if (!formula || (formula.display && node.parent?.name !== "Document")) return;
+    const href = prefix + formulas.size;
+    formulas.set(href, { ...formula, raw: source.slice(formula.from, formula.to) });
+    const marker = `[\u200b](${href})`;
+    markdown += source.slice(offset, formula.from) + (formula.display ? `\n\n${marker}\n\n` : marker);
+    offset = formula.to;
+    return false;
+  } });
+  return formulas.size ? { markdown: markdown + source.slice(offset), formulas } : null;
+}
+
+export function installMarkdownMath(node: unknown, formulas: NonNullable<ReturnType<typeof prepareMarkdownMath>>["formulas"]): () => void {
+  const root = node as HTMLElement | null;
+  const dom = root?.ownerDocument;
+  if (Platform.OS !== "web" || !root || !dom?.defaultView) return () => {};
+  const cleanups: (() => void)[] = [];
+  const preventNavigation = (event: Event) => { event.preventDefault(); event.stopImmediatePropagation(); };
+  const refresh = () => {
+    for (const anchor of Array.from(root.querySelectorAll<HTMLAnchorElement>("a[href]"))) {
+      const href = anchor.getAttribute("href");
+      if (!href) continue;
+      const formula = formulas.get(href);
+      if (!formula) continue;
+      const preview = dom.createElement("span");
+      renderFormula(preview, formula, formula.raw);
+      if (formula.display) {
+        preview.style.display = "block";
+        preview.style.textAlign = "center";
+        preview.style.overflowX = "auto";
+      }
+      const style = anchor.getAttribute("style");
+      const tabIndex = anchor.getAttribute("tabindex");
+      anchor.style.color = "inherit";
+      anchor.style.textDecoration = "none";
+      anchor.style.cursor = "text";
+      anchor.removeAttribute("href");
+      anchor.removeAttribute("tabindex");
+      anchor.addEventListener("click", preventNavigation, true);
+      anchor.append(preview);
+      cleanups.push(() => {
+        anchor.removeEventListener("click", preventNavigation, true);
+        anchor.setAttribute("href", href);
+        if (style === null) anchor.removeAttribute("style"); else anchor.setAttribute("style", style);
+        if (tabIndex !== null) anchor.setAttribute("tabindex", tabIndex);
+        preview.remove();
+      });
+    }
+  };
+  refresh();
+  const observer = new dom.defaultView.MutationObserver(refresh);
+  observer.observe(root, { childList: true, subtree: true });
+  return () => { observer.disconnect(); for (const cleanup of cleanups) cleanup(); };
+}
+
+function editPreviewOnClick(node: HTMLElement, view: EditorView, anchor: number): void {
+  node.title = "点击编辑 Markdown 源码";
+  node.addEventListener("click", () => {
+    view.dispatch({ selection: { anchor }, scrollIntoView: true });
+    view.focus();
+  });
+}
+
+class FormulaPreview extends WidgetType {
+  constructor(readonly formula: MarkdownFormula, readonly raw: string) { super(); }
+  eq(other: FormulaPreview): boolean {
+    return this.formula.from === other.formula.from && this.formula.display === other.formula.display && this.raw === other.raw;
+  }
+  toDOM(view: EditorView): HTMLElement {
+    const node = view.dom.ownerDocument.createElement(this.formula.display ? "div" : "span");
+    node.className = this.formula.display ? "notes-md-formula-block" : "notes-md-formula-inline";
+    renderFormula(node, this.formula, this.raw);
+    editPreviewOnClick(node, view, this.formula.from);
+    return node;
+  }
+}
+
+class CodePreview extends WidgetType {
+  constructor(readonly code: string, readonly language: string, readonly anchor: number) { super(); }
+  eq(other: CodePreview): boolean {
+    return this.code === other.code && this.language === other.language && this.anchor === other.anchor;
+  }
+  toDOM(view: EditorView): HTMLElement {
+    const doc = view.dom.ownerDocument;
+    const block = doc.createElement("div");
+    block.className = "notes-md-fence";
+    if (this.language) {
+      const label = doc.createElement("div");
+      label.className = "notes-md-fence-label";
+      label.textContent = this.language;
+      block.append(label);
+    }
+    const pre = doc.createElement("pre");
+    const code = doc.createElement("code");
+    code.textContent = this.code;
+    pre.append(code);
+    block.append(pre);
+    editPreviewOnClick(block, view, this.anchor);
+    return block;
+  }
+}
+
+const previewMarks: Record<string, string> = {
+  StrongEmphasis: "notes-md-bold", Emphasis: "notes-md-italic", Strikethrough: "notes-md-strike",
+  InlineCode: "notes-md-code", CodeText: "notes-md-code", Link: "notes-md-link", Autolink: "notes-md-link",
+  Table: "notes-md-code",
+};
+
+function liveMarkdownDecorations(state: EditorState, focused: boolean): DecorationSet {
+  const doc = state.doc;
+  const source = doc.toString();
+  const ranges: ReturnType<Decoration["range"]>[] = [];
+  const showSyntax = (from: number, to: number) => focused && state.selection.ranges.some((range) =>
+    doc.lineAt(range.from).from <= to && doc.lineAt(range.to).to >= from);
+  const canReplaceBlock = (from: number, to: number) =>
+    !source.slice(doc.lineAt(from).from, from).trim() && !source.slice(to, doc.lineAt(to).to).trim();
+  const hide = (from: number, to: number) => {
+    if (to > from && !showSyntax(from, to)) ranges.push(Decoration.replace({}).range(from, to));
+  };
+  syntaxTree(state).iterate({ enter: ({ name, node, from, to }) => {
+    if (to <= from) return;
+    const formula = formulaAt(node, source);
+    if (formula) {
+      const editing = formula.display ? showSyntax(from, to) : focused && state.selection.ranges.some((range) => range.from < to && range.to >= from);
+      if (!editing && (!formula.display || canReplaceBlock(from, to))) {
+        const start = formula.display ? doc.lineAt(from).from : from;
+        const end = formula.display ? doc.lineAt(to).to : to;
+        ranges.push(Decoration.replace({ block: formula.display, widget: new FormulaPreview(formula, source.slice(from, to)) }).range(start, end));
+        return false;
+      }
+    }
+    if (name === "FencedCode" || name === "CodeBlock") {
+      const parts = node.getChildren("CodeText");
+      const info = node.getChild("CodeInfo");
+      const closed = name === "CodeBlock" || node.getChildren("CodeMark").length >= 2;
+      if (!formula && closed && canReplaceBlock(from, to) && !showSyntax(from, to)) {
+        const code = parts.map((part) => source.slice(part.from, part.to)).join("");
+        const language = info ? source.slice(info.from, info.to).trim() : "";
+        ranges.push(Decoration.replace({ block: true, widget: new CodePreview(code, language, parts[0]?.from ?? from) }).range(doc.lineAt(from).from, doc.lineAt(to).to));
+        return false;
+      }
+      for (let line = doc.lineAt(from).number, end = doc.lineAt(to).number; line <= end; line++) {
+        ranges.push(Decoration.line({ class: "notes-md-fence-source" }).range(doc.line(line).from));
+      }
+    }
+    const heading = /^(?:ATX|Setext)Heading([1-6])$/.exec(name);
+    if (heading) ranges.push(Decoration.line({ class: `notes-md-heading-${heading[1]}` }).range(doc.lineAt(from).from));
+    if (previewMarks[name]) ranges.push(Decoration.mark({ class: previewMarks[name] }).range(from, to));
+    if (name === "EmphasisMark" || name === "StrikethroughMark" || (name === "CodeMark" && node.parent?.name === "InlineCode")) hide(from, to);
+    if (name === "HeaderMark" && !node.parent?.name.startsWith("Setext")) {
+      const trailing = /^[ \t]*/.exec(source.slice(to, doc.lineAt(to).to))?.[0].length ?? 0;
+      hide(from, to + trailing);
+    }
+    if (name === "QuoteMark") {
+      ranges.push(Decoration.line({ class: "notes-md-quote" }).range(doc.lineAt(from).from));
+      hide(from, source[to] === " " ? to + 1 : to);
+    }
+    if (name === "ListMark" && node.parent?.parent?.name === "BulletList" && !showSyntax(from, to)) {
+      const body = node.nextSibling;
+      if (!body || taskMarkerOffset(body.getChild("TaskMarker") ?? body, source) === null) {
+        ranges.push(Decoration.replace({ widget: bullet }).range(from, to));
+      }
+    }
+    if (name === "Link") {
+      const start = node.getChild("LinkMark");
+      const close = start?.nextSibling?.name === "LinkMark" ? start.nextSibling : node.getChildren("LinkMark")[1];
+      if (start && close && start.to < close.from && !source.slice(close.from, to).includes("\n")) {
+        hide(start.from, start.to);
+        hide(close.from, to);
+      }
+    }
+    const offset = name === "TaskMarker" || name === "Paragraph" ? taskMarkerOffset(node, source) : null;
+    if (offset !== null) {
+      const taskItem = name === "TaskMarker" ? node.parent?.parent : node.parent;
+      const listMark = taskItem?.getChild("ListMark");
+      if (listMark && listMark.to < offset - 1) hide(listMark.from, offset - 1);
+      if (!showSyntax(offset - 1, offset + 1)) {
+        ranges.push(Decoration.replace({ widget: new TaskCheckbox(offset, source[offset].toLowerCase() === "x", state.readOnly) }).range(offset - 1, offset + 2));
+      }
+    }
+  } });
+  return Decoration.set(ranges, true);
+}
+
+const markdownFocus = StateEffect.define<boolean>();
+const liveMarkdownPreview = StateField.define<{ focused: boolean; decorations: DecorationSet }>({
+  create: (state) => ({ focused: false, decorations: liveMarkdownDecorations(state, false) }),
+  update(previous, transaction) {
+    const focus = transaction.effects.find((effect) => effect.is(markdownFocus));
+    const focused = focus?.value ?? previous.focused;
+    const { state, startState } = transaction;
+    if (transaction.docChanged || transaction.selection || focused !== previous.focused || startState.readOnly !== state.readOnly || syntaxTree(startState) !== syntaxTree(state)) {
+      return { focused, decorations: liveMarkdownDecorations(state, focused) };
+    }
+    return previous;
+  },
+  provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
+});
+
+const markdownLinePrefix = /^(?:(?<heading>#{1,6})(?:[ \t]+|$)|(?:(?<bullet>[-+*])|(?<number>\d{1,9}[.)]))(?:[ \t]+|$)(?:(?<task>\[[ xX]\])(?:[ \t]+|$))?)/;
+
+function blockPrefix(format: MarkdownBlockFormat, index: number): string {
+  if (typeof format === "object") return `${"#".repeat(format.heading)} `;
+  if (format === "ordered-list") return `${index + 1}. `;
+  return format === "task" ? "- [ ] " : "- ";
+}
+
+function formatMarkdown(view: EditorView, format: MarkdownFormat): void {
+  view.dispatch(view.state.changeByRange((range) => {
+    if (format === "bold" || format === "italic") {
+      const inline = format === "bold" ? "**" : "*";
+      const selected = view.state.doc.sliceString(range.from, range.to);
+      return {
+        changes: { from: range.from, to: range.to, insert: inline + selected + inline },
+        range: EditorSelection.range(range.from + inline.length, range.to + inline.length),
+      };
+    }
+    const doc = view.state.doc;
+    const start = doc.lineAt(range.from).number;
+    const end = doc.lineAt(range.empty ? range.to : range.to - 1).number;
+    const lines = [];
+    for (let number = start; number <= end; number++) {
+      const line = doc.line(number);
+      if (start !== end && !line.text.trim()) continue;
+      const indent = /^[ \t]*/.exec(line.text)?.[0].length ?? 0;
+      const marker = markdownLinePrefix.exec(line.text.slice(indent));
+      const groups = marker?.groups;
+      const active = typeof format === "object" ? groups?.heading?.length === format.heading
+        : format === "task" ? !!groups?.task
+        : !groups?.task && !!(format === "ordered-list" ? groups?.number : groups?.bullet);
+      const from = line.from + indent;
+      lines.push({ from, to: from + (marker?.[0].length ?? 0), active });
+    }
+    const remove = lines.every((line) => line.active);
+    const changes = view.state.changes(lines.map(({ from, to }, index) => ({ from, to, insert: remove ? "" : blockPrefix(format, index) })));
+    const anchor = changes.mapPos(range.anchor, 1);
+    const head = changes.mapPos(range.head, 1);
+    return { changes, range: EditorSelection.range(anchor, head) };
+  }));
+  view.focus();
+}
+
+export function mountMarkdownEditor(node: unknown, value: string, colors: MarkdownEditorColors, onChange: (markdown: string) => void): { format(format: MarkdownFormat): void; setEditable(enabled: boolean): void; destroy(): void } | null {
+  const parent = node as HTMLElement | null;
+  if (Platform.OS !== "web" || !parent?.ownerDocument?.createElement) return null;
+  const editable = new Compartment();
+  const editState = (enabled: boolean) => [EditorView.editable.of(enabled), EditorState.readOnly.of(!enabled)];
+  const lineEnding = value.includes("\r\n") && !/(^|[^\r])\n/.test(value) ? "\r\n" : "\n";
+  const view = new EditorView({
+    parent,
+    state: EditorState.create({
+      doc: value,
+      extensions: [
+        markdown({ base: markdownLanguage, extensions: markdownMath }), history(), keymap.of([...defaultKeymap, ...historyKeymap]),
+        editable.of(editState(true)), EditorView.lineWrapping, liveMarkdownPreview,
+        EditorView.focusChangeEffect.of((_state, focused) => markdownFocus.of(focused)),
+        placeholder("输入内容，或使用上方的格式按钮"),
+        EditorView.contentAttributes.of({ "aria-label": "笔记内容（渲染）", spellcheck: "false" }),
+        EditorView.updateListener.of((update) => { if (update.docChanged) onChange(update.state.doc.toString().replace(/\n/g, lineEnding)); }),
+        EditorView.theme({
+          "&": { width: "100%", color: colors.foreground, backgroundColor: colors.surface1 },
+          "&.cm-focused": { outline: "none" },
+          ".cm-content": { fontFamily: "system-ui, sans-serif", lineHeight: "1.65", padding: "4px 0" },
+          ".cm-line": { padding: "0" },
+          ".cm-cursor": { borderLeftColor: colors.foreground },
+          ".notes-md-heading-1": { fontSize: "1.65em", fontWeight: "700" },
+          ".notes-md-heading-2": { fontSize: "1.4em", fontWeight: "700" },
+          ".notes-md-heading-3": { fontSize: "1.25em", fontWeight: "650" },
+          ".notes-md-heading-4": { fontSize: "1.15em", fontWeight: "650" },
+          ".notes-md-heading-5": { fontSize: "1.05em", fontWeight: "650" },
+          ".notes-md-heading-6": { fontSize: "1em", fontWeight: "650", color: colors.foregroundMuted },
+          ".notes-md-bold": { fontWeight: "700" },
+          ".notes-md-italic": { fontStyle: "italic" },
+          ".notes-md-strike": { textDecoration: "line-through" },
+          ".notes-md-link": { color: colors.accent, textDecoration: "underline" },
+          ".notes-md-quote": { borderLeft: `3px solid ${colors.border}`, paddingLeft: "8px", color: colors.foregroundMuted },
+          ".notes-md-code": { fontFamily: "monospace", backgroundColor: colors.surface2 },
+          ".notes-md-fence-source": { fontFamily: "monospace", backgroundColor: colors.surface2 },
+          ".notes-md-fence": { backgroundColor: colors.surface2, border: `1px solid ${colors.border}`, borderRadius: "6px", padding: "8px 10px", maxWidth: "100%", cursor: "text" },
+          ".notes-md-fence pre": { margin: "0", overflowX: "auto", fontFamily: "monospace" },
+          ".notes-md-fence-label": { color: colors.foregroundMuted, fontSize: "0.8em", paddingBottom: "4px" },
+          ".notes-md-formula-block": { textAlign: "center", overflowX: "auto", padding: "4px 0", cursor: "text" },
+          ".notes-md-formula-inline": { cursor: "text" },
+          ".cm-placeholder": { color: colors.foregroundMuted },
+          "input[type=checkbox]": { accentColor: colors.accent, verticalAlign: "middle", cursor: "pointer" },
+        }),
+      ],
+    }),
+  });
+  return {
+    format: (format) => { if (!view.state.readOnly) formatMarkdown(view, format); },
+    setEditable: (enabled) => { if (view.state.readOnly === enabled) view.dispatch({ effects: editable.reconfigure(editState(enabled)) }); },
+    destroy: () => view.destroy(),
+  };
+}
 
 export function supportsHover(): boolean {
   return Platform.OS === "web" && typeof window !== "undefined" && !!window.matchMedia?.("(hover: hover) and (pointer: fine)").matches;

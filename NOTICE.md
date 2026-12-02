@@ -30,6 +30,22 @@ The bundled Marked lexer in `client/vendor/marked.js` and its associated
 types are copied from Better Paseo. Their license notices are in
 `client/vendor/marked.LICENSE`.
 
+The MIT license text above also applies to these Markdown editor dependencies.
+
+- `@codemirror/*`, Copyright (C) 2018-2021 by Marijn Haverbeke
+  <marijn@haverbeke.berlin> and others
+- `@lezer/common`, `@lezer/css`, `@lezer/highlight`, `@lezer/html`,
+  `@lezer/javascript`, `@lezer/lr`, `style-mod`, Copyright (C) 2018 by
+  Marijn Haverbeke <marijn@haverbeke.berlin> and others
+- `@lezer/markdown`, Copyright (C) 2020 by Marijn Haverbeke
+  <marijn@haverbeke.berlin> and others
+- `crelt`, Copyright (C) 2020 by Marijn Haverbeke <marijn@haverbeke.berlin>
+- `@marijn/find-cluster-break`, Copyright (C) 2024 by Marijn Haverbeke
+  <marijn@haverbeke.berlin>
+- `w3c-keyname`, Copyright (C) 2016 by Marijn Haverbeke
+  <marijn@haverbeke.berlin> and others
+- `katex`, Copyright (c) 2013-2020 Khan Academy and other contributors
+
 The selection toolbar style and theme palette are adapted from Codex Style
 Annotations (https://github.com/xzthemeofsss/paseo-plugins), licensed under MIT:
 

@@ -1,5 +1,6 @@
 import { defineRpc, defineSettings, defineSubscription, settingsRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { setMarkdownTask } from "./markdown-tasks";
 
 const legacyNoteSchema = z.object({
   id: z.string().min(1),
@@ -90,6 +91,7 @@ export const notesWatch = defineSubscription({
 export type NoteChange =
   | { kind: "create"; note: Note }
   | { kind: "update"; previous: Note; title: string; content: string; projectId: string | null; projectName: string; workspaceId: string | null; workspaceName: string; folderId: string | null; tags: string[]; at: string }
+  | { kind: "task.set"; id: string; previousContent: string; offset: number; checked: boolean; at: string }
   | { kind: "lifecycle"; action: NoteLifecycleAction; id: string; previous: NoteLifecycle; at: number }
   | { kind: "trash.expire"; at: number }
   | { kind: "folder.create"; folder: Folder }
@@ -171,6 +173,15 @@ export function applyChange(document: Notes, change: NoteChange): Notes {
     if (document.notes.some((note) => note.id === change.note.id)) throw new Error("笔记编号冲突，请重试。");
     requireFolder(folders, change.note.folderId);
     return { ...document, notes: [{ ...change.note, tags: normalizeTags(change.note.tags) }, ...document.notes] };
+  }
+  if (change.kind === "task.set") {
+    const current = document.notes.find((note) => note.id === change.id);
+    if (!current || current.lifecycle.status === "trash") throw new Error("笔记已删除，无法修改任务状态。");
+    if (current.content !== change.previousContent) throw new Error("笔记内容已在其他窗口修改，请重新勾选。");
+    const content = setMarkdownTask(current.content, change.offset, change.checked);
+    if (content === null) throw new Error("找不到任务复选框，请重新打开笔记。");
+    if (content === current.content) return document;
+    return { ...document, notes: document.notes.map((note) => note.id === current.id ? { ...note, content, updatedAt: change.at } : note) };
   }
   const current = document.notes.find((note) => note.id === change.previous.id);
   if (!current) throw new Error("笔记已被删除，无法保存。");
