@@ -21,30 +21,56 @@ const categorizedNoteSchema = legacyNoteSchema.extend({
   folderId: z.string().min(1).nullable(),
   tags: z.array(z.string().trim().min(1).max(50)).max(20),
 });
-export const noteSchema = categorizedNoteSchema.extend({
+const sourcedNoteSchema = categorizedNoteSchema.extend({
   origin: z.object({ projectId: z.string().nullable(), projectName: z.string(), workspaceId: z.string().nullable(), workspaceName: z.string() }).nullable(),
 });
+const noteLifecycleSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("active") }),
+  z.object({ status: z.literal("archived") }),
+  z.object({ status: z.literal("trash"), deletedAt: z.iso.datetime(), restoreTo: z.enum(["active", "archived"]) }),
+]);
+export const noteSchema = sourcedNoteSchema.extend({ lifecycle: noteLifecycleSchema });
 export const folderSchema = z.object({ id: z.string().min(1), name: z.string().trim().min(1).max(100), parentId: z.string().min(1).nullable() });
 export type Note = z.infer<typeof noteSchema>;
 export type Folder = z.infer<typeof folderSchema>;
+export type NoteLifecycle = Note["lifecycle"];
+export type NoteArea = NoteLifecycle["status"];
+export type NoteLifecycleAction = "archive" | "unarchive" | "trash" | "restore" | "purge";
+export const noteLifecycleActions: Record<NoteArea, readonly NoteLifecycleAction[]> = {
+  active: ["archive", "trash"],
+  archived: ["unarchive", "trash"],
+  trash: ["restore", "purge"],
+};
+export const trashRetentionDays = 90;
+const trashRetentionMs = trashRetentionDays * 24 * 60 * 60 * 1000;
 export const NOTE_CODE_PREFIX = "paseo-note:";
 export const noteCode = (id: string): string => `${NOTE_CODE_PREFIX}${encodeURIComponent(id)}`;
 
-export const notesSchema = z.preprocess((value) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0 ? { notes: [], folders: [] } : value, z.object({ notes: z.array(noteSchema), folders: z.array(folderSchema) }));
+const defaultEmptyNotes = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0 ? { notes: [], folders: [] } : value;
+export const notesSchema = z.preprocess(defaultEmptyNotes, z.object({ notes: z.array(noteSchema), folders: z.array(folderSchema) }));
 export type Notes = z.infer<typeof notesSchema>;
 export function migrateNotes(values: unknown, fromVersion: number): Notes {
   if (fromVersion === 1) {
     const old = z.object({ notes: z.array(legacyNoteSchema).default([]) }).parse(values);
-    return { notes: old.notes.map((note) => ({ ...note, folderId: null, tags: [], origin: null })), folders: [] };
+    return { notes: old.notes.map((note) => ({ ...note, folderId: null, tags: [], origin: null, lifecycle: { status: "active" } })), folders: [] };
   }
   if (fromVersion === 2) {
-    const old = z.preprocess((value) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0 ? { notes: [], folders: [] } : value, z.object({ notes: z.array(categorizedNoteSchema), folders: z.array(folderSchema) })).parse(values);
-    return { ...old, notes: old.notes.map((note) => ({ ...note, origin: null })) };
+    const old = z.preprocess(defaultEmptyNotes, z.object({ notes: z.array(categorizedNoteSchema), folders: z.array(folderSchema) })).parse(values);
+    return { ...old, notes: old.notes.map((note) => ({ ...note, origin: null, lifecycle: { status: "active" } })) };
+  }
+  if (fromVersion === 3) {
+    const old = z.preprocess(defaultEmptyNotes, z.object({ notes: z.array(sourcedNoteSchema), folders: z.array(folderSchema) })).parse(values);
+    return { ...old, notes: old.notes.map((note) => ({ ...note, lifecycle: { status: "active" } })) };
   }
   throw new Error("不支持的笔记数据版本。");
 }
-export const notesSettings = defineSettings({ id: "notes", scope: "host", version: 3, schema: notesSchema, migrate: migrateNotes });
+export const notesSettings = defineSettings({ id: "notes", scope: "host", version: 4, schema: notesSchema, migrate: migrateNotes });
 export const notesRpc = settingsRpc(notesSettings.id);
+export const notesTimeRpc = defineRpc({
+  name: "notes.time",
+  input: z.object({}),
+  output: z.object({ now: z.number().int().nonnegative() }),
+});
 
 export const workspaceStatusRpc = defineRpc({
   name: "workspace.status",
@@ -56,7 +82,7 @@ export const notesWatch = defineSubscription({
   name: "notes.watch",
   input: z.object({}),
   event: z.discriminatedUnion("status", [
-    z.object({ status: z.literal("ready"), revision: z.string(), values: notesSchema }),
+    z.object({ status: z.literal("ready"), revision: z.string(), values: notesSchema, hostTime: z.number().int().nonnegative() }),
     z.object({ status: z.literal("invalid"), revision: z.string(), error: z.string() }),
   ]),
 });
@@ -64,7 +90,8 @@ export const notesWatch = defineSubscription({
 export type NoteChange =
   | { kind: "create"; note: Note }
   | { kind: "update"; previous: Note; title: string; content: string; projectId: string | null; projectName: string; workspaceId: string | null; workspaceName: string; folderId: string | null; tags: string[]; at: string }
-  | { kind: "delete"; id: string }
+  | { kind: "lifecycle"; action: NoteLifecycleAction; id: string; previous: NoteLifecycle; at: number }
+  | { kind: "trash.expire"; at: number }
   | { kind: "folder.create"; folder: Folder }
   | { kind: "folder.rename"; previous: Folder; name: string }
   | { kind: "folder.delete"; previous: Folder; at: string };
@@ -93,7 +120,35 @@ function requireFolder(folders: Folder[], id: string | null): void {
   if (id !== null && !folders.some((folder) => folder.id === id)) throw new Error("文件夹已不存在，请重新选择。");
 }
 
+export function trashExpiresAt(lifecycle: NoteLifecycle): number {
+  return lifecycle.status === "trash" ? Date.parse(lifecycle.deletedAt) + trashRetentionMs : Infinity;
+}
+
+function applyLifecycleChange(document: Notes, change: Extract<NoteChange, { kind: "lifecycle" }>): Notes {
+  const note = document.notes.find((item) => item.id === change.id);
+  if (!note) throw new Error("笔记已被删除。");
+  const { lifecycle } = note;
+  const { action, previous, at } = change;
+  if (lifecycle.status !== previous.status ||
+      (lifecycle.status === "trash" && previous.status === "trash" && lifecycle.deletedAt !== previous.deletedAt) ||
+      !noteLifecycleActions[lifecycle.status].includes(action)) {
+    throw new Error("笔记状态已改变，请刷新后重试。");
+  }
+  if (trashExpiresAt(lifecycle) <= at) throw new Error("笔记已超过回收站保留期限。");
+  if (action === "purge") return { ...document, notes: document.notes.filter((item) => item.id !== note.id) };
+  let next: NoteLifecycle;
+  if (lifecycle.status === "trash") next = { status: lifecycle.restoreTo };
+  else if (action === "trash") next = { status: "trash", deletedAt: new Date(at).toISOString(), restoreTo: lifecycle.status };
+  else next = { status: action === "archive" ? "archived" : "active" };
+  return { ...document, notes: document.notes.map((item) => item.id === note.id ? { ...item, lifecycle: next } : item) };
+}
+
 export function applyChange(document: Notes, change: NoteChange): Notes {
+  if (change.kind === "lifecycle") return applyLifecycleChange(document, change);
+  if (change.kind === "trash.expire") {
+    const notes = document.notes.filter((note) => trashExpiresAt(note.lifecycle) > change.at);
+    return notes.length === document.notes.length ? document : { ...document, notes };
+  }
   const { folders } = document;
   if (change.kind === "folder.create") {
     if (folders.some((folder) => folder.id === change.folder.id)) throw new Error("文件夹编号冲突，请重试。");
@@ -117,7 +172,6 @@ export function applyChange(document: Notes, change: NoteChange): Notes {
     requireFolder(folders, change.note.folderId);
     return { ...document, notes: [{ ...change.note, tags: normalizeTags(change.note.tags) }, ...document.notes] };
   }
-  if (change.kind === "delete") return { ...document, notes: document.notes.filter((note) => note.id !== change.id) };
   const current = document.notes.find((note) => note.id === change.previous.id);
   if (!current) throw new Error("笔记已被删除，无法保存。");
   if (JSON.stringify(noteSchema.parse(current)) !== JSON.stringify(noteSchema.parse(change.previous))) throw new Error("笔记已在其他窗口修改，请取消编辑并重新打开后再保存。");

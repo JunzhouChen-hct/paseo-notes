@@ -1,11 +1,11 @@
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import type { PluginScreenProps, PluginSurfaceProps, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import type { RpcOutput } from "@getpaseo/plugin";
 import { usePaseo, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { copyText, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, Text, TextInput, View } from "react-native";
-import { normalizeTags, noteCode, notesRpc, notesWatch, workspaceStatusRpc, type Folder, type Note, type NoteChange, type Notes } from "../shared/notes";
+import { normalizeTags, noteCode, noteLifecycleActions, notesRpc, notesTimeRpc, notesWatch, trashExpiresAt, trashRetentionDays, workspaceStatusRpc, type Folder, type Note, type NoteArea, type NoteChange, type NoteLifecycleAction, type Notes } from "../shared/notes";
 import { NoteFilters, type Project, type Workspace } from "./filters";
 import { FolderPicker } from "./folder-picker";
 import { ActionButton, IconButton, InlineIcon } from "./icon-button";
@@ -15,28 +15,48 @@ import { recoverSelectionMarkdown } from "./markdown-source";
 import { newId, saveChange } from "./store";
 import { canonicalTag, TagEditor } from "./tag-editor";
 import { buildNoteTree, folderPath } from "./tree";
-import { NoteTree } from "./tree-view";
+import { NoteTree, type NoteMenuAction } from "./tree-view";
 
 type Catalog = { projects: Project[]; workspaces: Workspace[] };
 type Draft = { title: string; content: string; projectId: string | null; workspaceId: string | null; folderId: string | null; tags: string[] };
 type Mode = "list" | "view" | "new" | "edit";
 type FolderDialog = { kind: "create"; parent: Folder | null } | { kind: "rename"; previous: Folder };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const noteAreas: { id: NoteArea; label: string; empty: string }[] = [
+  { id: "active", label: "笔记", empty: "还没有笔记。可在对话中选中文字，或点击新建笔记。" },
+  { id: "archived", label: "归档", empty: "还没有归档笔记。" },
+  { id: "trash", label: "回收站", empty: "回收站为空。" },
+];
+const lifecycleActions: Record<NoteLifecycleAction, Omit<NoteMenuAction, "onPress">> = {
+  archive: { label: "归档笔记", icon: "Archive" },
+  unarchive: { label: "取消归档", icon: "ArchiveRestore" },
+  trash: { label: "删除笔记", icon: "Trash2", danger: true },
+  restore: { label: "恢复笔记", icon: "Undo2" },
+  purge: { label: "彻底删除", icon: "Trash2", danger: true },
+};
 
 export function NotesScreen(props: PluginScreenProps) {
   return <NotesHostScreen key={props.host.id} {...props} />;
 }
 
-function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps) {
+export function NotesPanel(props: PluginWorkspacePanelProps) {
+  return <NotesHostScreen key={props.host.id} {...props} inExplorer />;
+}
+
+function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }: PluginSurfaceProps & { inExplorer?: boolean }) {
   const paseo = usePaseo();
   const toast = useToast();
+  const compact = layout.compact || inExplorer;
   const read = useRpc(notesRpc.read);
   const write = useRpc(notesRpc.write);
+  const readHostTime = useRpc(notesTimeRpc);
   const readWorkspaceStatus = useRpc(workspaceStatusRpc);
   const [document, setDocument] = useState<Notes | null>(null);
   const [loadError, setLoadError] = useState("");
+  const hostTimeOffset = useRef(0);
   const watch = useSubscription(notesWatch, {}, (event) => {
     if (event.status === "invalid") { setLoadError(event.error); return; }
+    hostTimeOffset.current = event.hostTime - Date.now();
     setLoadError("");
     setDocument(event.values);
   });
@@ -83,6 +103,7 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
     return { projects: [...projects.values()].sort((a, b) => a.name.localeCompare(b.name)), workspaces: [...workspaces.values()].sort((a, b) => a.name.localeCompare(b.name)) };
   }, [notes, catalogQuery.data, workspaceStatusQuery.data]);
   const [mode, setMode] = useState<Mode>("list");
+  const [area, setArea] = useState<NoteArea>("active");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dragging, setDragging] = useState<Note | null>(null);
   const draggingRef = useRef<Note | null>(null);
@@ -108,7 +129,11 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
   const [originalLoading, setOriginalLoading] = useState(false);
   const originalTicket = useRef(0);
   useEffect(() => { setCollapsed(new Set()); setVisibleFolders(new Set()); }, [search, projectFilters, workspaceFilters, tagFilters]);
-  const selected = notes.find((item) => item.id === selectedId) ?? null;
+  const activeArea = area === "active";
+  const trashArea = area === "trash";
+  const now = Date.now() + hostTimeOffset.current;
+  const areaNotes = notes.filter((note) => note.lifecycle.status === area && trashExpiresAt(note.lifecycle) > now);
+  const selected = areaNotes.find((item) => item.id === selectedId) ?? null;
   const sourceAgentQuery = useQuery({
     queryKey: ["notes-source-agent", host.id, selected?.agentId],
     enabled: mode === "view" && !!selected?.agentId,
@@ -135,10 +160,10 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
   const muted = { color: c.foregroundMuted, fontSize: 14, lineHeight: 20 };
   const field = { borderWidth: 1, borderColor: c.border, borderRadius: 8, color: c.foreground, backgroundColor: c.surface1, paddingHorizontal: 10, paddingVertical: 8, fontSize: 14, lineHeight: 20 };
   const query = search.trim().toLocaleLowerCase();
-  const shown = notes.filter((note) => (!projectFilters.length || (note.projectId !== null && projectFilters.includes(note.projectId))) && (!workspaceFilters.length || (note.workspaceId !== null && workspaceFilters.includes(note.workspaceId))) && (!tagFilters.length || note.tags.some((tag) => tagFilters.includes(tag))) && (!query || `${note.title}\n${note.content}\n${note.original ?? ""}\n${note.tags.join(" ")}\n${noteCode(note.id)}`.toLocaleLowerCase().includes(query)));
+  const shown = areaNotes.filter((note) => (!projectFilters.length || (note.projectId !== null && projectFilters.includes(note.projectId))) && (!workspaceFilters.length || (note.workspaceId !== null && workspaceFilters.includes(note.workspaceId))) && (!tagFilters.length || note.tags.some((tag) => tagFilters.includes(tag))) && (!query || `${note.title}\n${note.content}\n${note.original ?? ""}\n${note.tags.join(" ")}\n${noteCode(note.id)}`.toLocaleLowerCase().includes(query)));
   const filtering = !!(query || projectFilters.length || workspaceFilters.length || tagFilters.length);
-  const tree = buildNoteTree(folders, shown, !filtering || dragging !== null, visibleFolders);
-  const tags = [...new Set(notes.flatMap((note) => note.tags))].sort((a, b) => a.localeCompare(b));
+  const tree = buildNoteTree(folders, shown, activeArea && (!filtering || dragging !== null), activeArea ? visibleFolders : undefined);
+  const tags = [...new Set(areaNotes.flatMap((note) => note.tags))].sort((a, b) => a.localeCompare(b));
 
   const projectName = (id: string | null) => catalog.projects.find((item) => item.id === id)?.name ?? "";
   const workspaceName = (id: string | null) => catalog.workspaces.find((item) => item.id === id)?.name ?? "";
@@ -150,7 +175,7 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
   };
   const change = async (operation: NoteChange) => saveChange(() => read({}), write, operation);
   const startDrag = (id: string): boolean => {
-    const note = notes.find((item) => item.id === id);
+    const note = areaNotes.find((item) => item.id === id);
     if (!note || saving) return false;
     draggingRef.current = note; setDragging(note); setSelectedId(id); setError("");
     return true;
@@ -175,6 +200,7 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
     setMode("new");
   };
   const startEdit = (note: Note) => {
+    if (saving) return;
     originalTicket.current++; setOriginalLoading(false);
     setError(""); setPrevious(note); setPreviewDraft(false); setTagInput("");
     setDraft({ title: note.title, content: note.content, projectId: note.projectId, workspaceId: note.workspaceId, folderId: note.folderId, tags: note.tags });
@@ -189,7 +215,7 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
     try {
       const noteTags = normalizeTags([...draft.tags, canonicalTag(tagInput, tags)]);
       if (mode === "new") {
-        const note: Note = { id: newId(), title, content: draft.content, original: null, origin: null, agentId: null, agentTitle: "", projectId: draft.projectId, projectName: projectName(draft.projectId), workspaceId: draft.workspaceId, workspaceName: workspaceName(draft.workspaceId), folderId: draft.folderId, tags: noteTags, createdAt: now, updatedAt: now };
+        const note: Note = { id: newId(), title, content: draft.content, original: null, origin: null, agentId: null, agentTitle: "", projectId: draft.projectId, projectName: projectName(draft.projectId), workspaceId: draft.workspaceId, workspaceName: workspaceName(draft.workspaceId), folderId: draft.folderId, tags: noteTags, createdAt: now, updatedAt: now, lifecycle: { status: "active" } };
         await change({ kind: "create", note });
         setSelectedId(note.id);
       } else if (previous) {
@@ -199,28 +225,41 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
     } catch (cause) { setError(errorText(cause)); }
     finally { setSaving(false); }
   };
-  const requestNoteDelete = (id: string) => {
-    if (saving) return;
-    const note = notes.find((item) => item.id === id);
-    if (!note) return;
-    setError(""); setNoteToDelete(note);
-  };
   const cancelNoteDelete = () => {
     if (saving) return;
     setNoteToDelete(null); setError("");
   };
-  const remove = async () => {
-    if (!noteToDelete || saving) return;
+  const runNoteAction = async (note: Note, action: NoteLifecycleAction) => {
+    if (saving) return;
     originalTicket.current++; setOriginalLoading(false);
     setSaving(true); setError("");
     try {
-      await change({ kind: "delete", id: noteToDelete.id });
+      const { now } = await readHostTime({});
+      await change({ kind: "lifecycle", action, id: note.id, previous: note.lifecycle, at: now });
       setMode("list");
-      setSelectedId((id) => id === noteToDelete.id ? null : id);
+      setSelectedId((id) => id === note.id ? null : id);
       setNoteToDelete(null);
     }
     catch (cause) { setError(errorText(cause)); }
     finally { setSaving(false); }
+  };
+  const requestNoteAction = (id: string, action: NoteLifecycleAction) => {
+    const note = areaNotes.find((item) => item.id === id);
+    if (!note || saving) return;
+    if (action === "purge") { setError(""); setNoteToDelete(note); }
+    else void runNoteAction(note, action);
+  };
+  const noteActions: NoteMenuAction[] = noteLifecycleActions[area].map((action) => ({
+    ...lifecycleActions[action],
+    onPress: (id) => requestNoteAction(id, action),
+  }));
+  const copyAction: NoteMenuAction = { label: "复制笔记编码", icon: "Copy", onPress: (id) => void copyCode(id) };
+  const switchArea = (next: NoteArea) => {
+    if (area === next || saving) return;
+    setArea(next);
+    setSelectedId(null);
+    setCollapsed(new Set());
+    setError("");
   };
   const openFolderDialog = (dialog: FolderDialog) => {
     setFolderError(""); setFolderDraft(dialog.kind === "rename" ? dialog.previous.name : ""); setFolderDialog(dialog);
@@ -267,21 +306,31 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
   const agentLabel = sourceAgentQuery.data?.status === "archived" ? "对话已归档" : sourceAgentQuery.data?.status === "unavailable" ? "对话不可用" : sourceAgentQuery.data?.status === "unknown" ? "对话状态未知" : "";
 
   return <View style={{ flex: 1, backgroundColor: c.surface0 }}>
-    <ScrollView contentContainerStyle={{ padding: layout.compact ? 14 : 24, gap: 14, paddingBottom: editing ? (layout.compact ? 14 : 24) : 48, flexGrow: editing ? 1 : undefined }} keyboardShouldPersistTaps="handled">
+    <ScrollView contentContainerStyle={{ padding: compact ? 14 : 24, gap: 14, paddingBottom: editing ? (compact ? 14 : 24) : 48, flexGrow: editing ? 1 : undefined }} keyboardShouldPersistTaps="handled">
       {status ? <Text accessibilityRole="alert" style={{ color: c.statusDanger }}>笔记读取失败：{status}</Text> : null}
       {catalogQuery.isError ? <Text style={{ color: c.statusWarning }}>项目列表读取失败：{errorText(catalogQuery.error)}。已有笔记仍可查看。</Text> : null}
       {error ? <Text accessibilityRole="alert" style={{ color: c.statusDanger }}>{error}</Text> : null}
       {!document && !status ? <Text style={muted}>正在读取笔记…</Text> : null}
       {mode === "list" && document ? <>
-        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 }}>{heading("笔记")}<View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{iconAction("新建文件夹", "FolderPlus", () => openFolderDialog({ kind: "create", parent: null }))}{action("新建笔记", () => startNew(null), true)}</View></View>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {noteAreas.map(({ id, label }) => action(label, () => switchArea(id), area === id, saving))}
+          </View>
+          {activeArea ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{iconAction("新建文件夹", "FolderPlus", () => openFolderDialog({ kind: "create", parent: null }))}{action("新建笔记", () => startNew(null), true, saving)}</View> : null}
+        </View>
+        {trashArea ? <Text style={muted}>回收站中的笔记会在删除 {trashRetentionDays} 天后自动清理。</Text> : null}
         <View style={{ minHeight: 38, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, borderWidth: 1, borderColor: c.border, borderRadius: 8, backgroundColor: c.surface1 }}>
           <InlineIcon name="Search" size={15} color={c.foregroundMuted} />
           <TextInput accessibilityLabel="搜索笔记" value={search} onChangeText={setSearch} placeholder="搜索标题、内容、标签或编码" placeholderTextColor={c.foregroundMuted} style={{ flex: 1, minWidth: 0, paddingVertical: 8, paddingHorizontal: 0, color: c.foreground, fontSize: 14, lineHeight: 20 }} />
         </View>
-        <NoteFilters theme={theme} hostId={host.id} projects={catalog.projects} workspaces={catalog.workspaces} notes={notes} projectIds={projectFilters} workspaceIds={workspaceFilters} tagIds={tagFilters} onProjectsChange={setProjectFilters} onWorkspacesChange={setWorkspaceFilters} onTagsChange={setTagFilters} />
+        <NoteFilters theme={theme} hostId={host.id} projects={catalog.projects} workspaces={catalog.workspaces} notes={areaNotes} projectIds={projectFilters} workspaceIds={workspaceFilters} tagIds={tagFilters} onProjectsChange={setProjectFilters} onWorkspacesChange={setWorkspaceFilters} onTagsChange={setTagFilters} />
         <Text style={muted}>{shown.length} 条笔记</Text>
-        <NoteTree theme={theme} tree={tree} collapsed={collapsed} selectedId={selectedId} dragging={dragging} onDragStart={startDrag} onCanDrop={(folderId) => !!draggingRef.current && draggingRef.current.folderId !== folderId} onDrop={(folderId) => void moveNote(folderId)} onDragEnd={endDrag} onToggle={(id) => setCollapsed((value) => { const next = new Set(value); if (next.has(id)) next.delete(id); else next.add(id); return next; })} onOpen={(note) => { originalTicket.current++; setOriginalLoading(false); setOriginalPreview(null); setSelectedId(note.id); setShowOriginal(false); setNoteToDelete(null); setError(""); setMode("view"); }} onCopyCode={(id) => void copyCode(id)} onDeleteNote={requestNoteDelete} onNewNote={(folder) => startNew(folder.id)} onCreate={(parent) => openFolderDialog({ kind: "create", parent })} onRename={(previous) => openFolderDialog({ kind: "rename", previous })} onDelete={(folder) => { setFolderError(""); setFolderToDelete(folder); }} />
-        {!shown.length ? <Text style={muted}>{notes.length || filtering ? "没有符合条件的笔记。" : "还没有笔记。可在对话中选中文字，或点击新建笔记。"}</Text> : null}
+        <NoteTree key={area} theme={theme} tree={tree} collapsed={collapsed} selectedId={selectedId} dragging={dragging} manageFolders={activeArea} menuActions={trashArea ? noteActions : [copyAction, ...noteActions]}
+          onDragStart={startDrag} onCanDrop={(folderId) => !!draggingRef.current && draggingRef.current.folderId !== folderId} onDrop={(folderId) => void moveNote(folderId)} onDragEnd={endDrag}
+          onToggle={(id) => setCollapsed((value) => { const next = new Set(value); if (next.has(id)) next.delete(id); else next.add(id); return next; })}
+          onOpen={(note) => { originalTicket.current++; setOriginalLoading(false); setOriginalPreview(null); setSelectedId(note.id); setShowOriginal(false); setNoteToDelete(null); setError(""); setMode("view"); }}
+          onNewNote={(folder) => startNew(folder.id)} onCreate={(parent) => openFolderDialog({ kind: "create", parent })} onRename={(previous) => openFolderDialog({ kind: "rename", previous })} onDelete={(folder) => { setFolderError(""); setFolderToDelete(folder); }} />
+        {!shown.length ? <Text style={muted}>{areaNotes.length || filtering ? "没有符合条件的笔记。" : noteAreas.find(({ id }) => id === area)?.empty}</Text> : null}
         <Modal title={folderDialog?.kind === "rename" ? "重命名文件夹" : "新建文件夹"} open={folderDialog !== null} onOpenChange={(open) => { if (!open && !saving) { setFolderDialog(null); setFolderError(""); } }}><Modal.Content>
           {folderDialog?.kind === "create" && folderDialog.parent ? <Text style={muted}>上级文件夹：{folderPath(folders, folderDialog.parent.id)}</Text> : null}
           <TextInput accessibilityLabel="文件夹名称" value={folderDraft} onChangeText={(value) => { setFolderDraft(value); setFolderError(""); }} placeholder="输入文件夹名称" placeholderTextColor={c.foregroundMuted} maxLength={100} onSubmitEditing={() => void saveFolder()} style={field} />
@@ -301,20 +350,20 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
               {heading(selected.title)}
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                {iconAction("编辑", "Pencil", () => startEdit(selected))}
+                {activeArea ? iconAction("编辑", "Pencil", () => startEdit(selected)) : null}
                 {selected.agentId && navigation ? iconAction("前往原对话", "ExternalLink", () => {
                   if (sourceAgentQuery.data?.status === "unavailable") { setError("原对话当前不可用，仍可查看保存的原始选文。"); return; }
                   openNoteSource(selected, paseo.agents.ref(selected.agentId!).timeline, () => navigation.openAgent({ agentId: selected.agentId!, serverId: host.id }), sourceWorkspaceStatus === "archived");
                 }) : null}
                 {sourceWorkspaceId && sourceWorkspaceStatus === "archived" && navigation ? iconAction("打开归档工作区", "FolderOpen", () => navigation.openWorkspace({ workspaceId: sourceWorkspaceId, serverId: host.id })) : null}
                 {selected.original !== null ? iconAction(showOriginal ? "查看笔记内容" : "查看原始选文", showOriginal ? "FileText" : "Eye", () => toggleOriginal(selected)) : null}
-                {iconAction("删除", "Trash2", () => requestNoteDelete(selected.id), true)}
+                {noteActions.map(({ label, icon, danger, onPress }) => iconAction(label, icon, () => onPress(selected.id), danger))}
               </View>
             </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {!trashArea ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Text selectable style={{ ...muted, flex: 1, minWidth: 0 }}>{noteCode(selected.id)}</Text>
               {iconAction("复制笔记编码", "Copy", () => void copyCode(selected.id))}
-            </View>
+            </View> : <Text style={muted}>自动清理时间：{new Date(trashExpiresAt(selected.lifecycle)).toLocaleString()}</Text>}
             <Text style={muted}>{[projectName(selected.projectId) || selected.projectName, selected.workspaceId ? `${workspaceName(selected.workspaceId) || selected.workspaceName || selected.workspaceId}${workspaceLabel}` : ""].filter(Boolean).join(" · ") || "未关联项目"}</Text>
             {selected.agentId ? <Text style={muted}>来源：{[selected.origin?.projectName || selected.origin?.projectId, selected.origin?.workspaceName || selected.origin?.workspaceId, selected.agentTitle || "原对话", selected.origin ? "" : "原始工作区未记录", agentLabel].filter(Boolean).join(" · ")}</Text> : null}
             {sourceWorkspaceStatus === "archived" ? <Text style={muted}>原对话所在工作区已归档，可尝试打开对话，或打开工作区查看恢复选项。</Text> : null}
@@ -323,7 +372,7 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
           <View style={{ height: 1, backgroundColor: c.border }} />
           <View style={{ gap: 8 }}>
             <Text style={muted}>{showOriginal ? "保存时的原始选文" : "笔记内容"}{showOriginal && originalLoading ? "（正在查找原文格式…）" : ""}</Text>
-            <NoteMarkdown value={(showOriginal ? (originalPreview?.id === selected.id ? originalPreview.markdown : selected.original) : selected.content) || ""} agentId={selected.agentId} workspaceId={selected.origin?.workspaceId ?? selected.workspaceId} style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }} />
+            <NoteMarkdown allowAddToChat={inExplorer} value={(showOriginal ? (originalPreview?.id === selected.id ? originalPreview.markdown : selected.original) : selected.content) || ""} agentId={selected.agentId} workspaceId={selected.origin?.workspaceId ?? selected.workspaceId} style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }} />
           </View>
         </>}
       </> : null}
@@ -335,7 +384,7 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
         </View>
         <View style={{ gap: 8, flexGrow: 1 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}><Text style={muted}>内容（支持 Markdown）</Text>{action(previewDraft ? "继续编辑" : "预览", () => setPreviewDraft(!previewDraft))}</View>
-          {previewDraft ? <NoteMarkdown accessibilityLabel="笔记内容预览" value={draft.content} agentId={mode === "edit" ? previous?.agentId ?? null : null} workspaceId={mode === "edit" ? previous?.origin?.workspaceId ?? draft.workspaceId : draft.workspaceId} style={{ padding: 14, borderRadius: 8, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, minHeight: layout.compact ? 180 : 260, flexGrow: 1 }} /> : <TextInput accessibilityLabel="笔记内容" value={draft.content} onChangeText={(content) => setDraft((value) => ({ ...value, content }))} placeholder="输入 Markdown 或普通文本" placeholderTextColor={c.foregroundMuted} multiline textAlignVertical="top" style={[field, { minHeight: layout.compact ? 180 : 260, flexGrow: 1 }]} />}
+          {previewDraft ? <NoteMarkdown allowAddToChat={inExplorer} accessibilityLabel="笔记内容预览" value={draft.content} agentId={mode === "edit" ? previous?.agentId ?? null : null} workspaceId={mode === "edit" ? previous?.origin?.workspaceId ?? draft.workspaceId : draft.workspaceId} style={{ padding: 14, borderRadius: 8, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, minHeight: compact ? 180 : 260, flexGrow: 1 }} /> : <TextInput accessibilityLabel="笔记内容" value={draft.content} onChangeText={(content) => setDraft((value) => ({ ...value, content }))} placeholder="输入 Markdown 或普通文本" placeholderTextColor={c.foregroundMuted} multiline textAlignVertical="top" style={[field, { minHeight: compact ? 180 : 260, flexGrow: 1 }]} />}
         </View>
         <View style={{ gap: 8, zIndex: 20 }}>
           <Text style={muted}>关联项目和工作区</Text>
@@ -349,13 +398,13 @@ function NotesHostScreen({ theme, layout, navigation, host }: PluginScreenProps)
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>{action(saving ? "正在保存…" : "保存", () => void save(), true, saving)}{action("取消", () => { setError(""); setMode(mode === "new" ? "list" : "view"); }, false, saving)}</View>
       </> : null}
     </ScrollView>
-    <Modal title="删除笔记" open={noteToDelete !== null} onOpenChange={(open) => { if (!open) cancelNoteDelete(); }}>
+    <Modal title="彻底删除笔记" open={noteToDelete !== null} onOpenChange={(open) => { if (!open) cancelNoteDelete(); }}>
       <Modal.Content>
-        <Text style={text}>确定删除“{noteToDelete?.title}”吗？删除后无法恢复。</Text>
+        <Text style={text}>确定彻底删除“{noteToDelete?.title}”吗？彻底删除后无法恢复。</Text>
         {error ? <Text accessibilityRole="alert" style={{ color: c.statusDanger }}>{error}</Text> : null}
         <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
           {action("取消", cancelNoteDelete, false, saving)}
-          <ActionButton theme={theme} label={saving ? "正在删除…" : "确认删除"} disabled={saving} onPress={() => void remove()} variant="danger" />
+          <ActionButton theme={theme} label={saving ? "正在删除…" : "确认彻底删除"} disabled={saving} onPress={() => { if (noteToDelete) void runNoteAction(noteToDelete, "purge"); }} variant="danger" />
         </View>
       </Modal.Content>
     </Modal>

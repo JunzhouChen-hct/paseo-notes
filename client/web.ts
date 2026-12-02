@@ -48,7 +48,7 @@ declare const document: {
 };
 declare const window: {
   getSelection(): SelectionLike | null;
-  getComputedStyle(element: ElementLike): { color: string; backgroundColor: string; fontFamily: string };
+  getComputedStyle(element: ElementLike): { color: string; backgroundColor: string; fontFamily: string; getPropertyValue(name: string): string };
   innerWidth: number;
   innerHeight: number;
   setTimeout(callback: () => void, delay: number): number;
@@ -63,6 +63,8 @@ const PANE = '[data-testid^="workspace-pane-"]';
 const TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
 const TAB_PREFIX = "workspace-tab-agent_";
 export const NOTE_ROW_PREFIX = "notes-note-";
+export const NOTE_SELECTION_ROOT = "notes-explorer-markdown";
+const NOTE_MARKDOWN = `[data-testid="${NOTE_SELECTION_ROOT}"]`;
 
 export function supportsHover(): boolean {
   return Platform.OS === "web" && typeof window !== "undefined" && !!window.matchMedia?.("(hover: hover) and (pointer: fine)").matches;
@@ -184,8 +186,11 @@ function selectionMarkdown(target: ElementLike, plain: string): string {
   }
 }
 
-type Capture = { text: string; markdown: string; agentId: string; rect: Rect; anchor: ElementLike; source: NonNullable<Note["source"]> };
-function selection(): Capture | null {
+type SelectedText = { text: string; markdown: string; rect: Rect; anchor: ElementLike };
+type ChatCapture = SelectedText & { kind: "chat"; agentId: string; source: NonNullable<Note["source"]> };
+type Capture = ChatCapture | (SelectedText & { kind: "note" });
+
+function selection(client: PluginClientContext): Capture | null {
   const selected = window.getSelection();
   if (!selected || selected.isCollapsed || selected.rangeCount !== 1) return null;
   const text = selected.toString();
@@ -193,29 +198,44 @@ function selection(): Capture | null {
   const range = selected.getRangeAt(0);
   const start = element(range.startContainer);
   const end = element(range.endContainer);
-  const chat = start?.closest(CHAT);
-  if (!start || !chat || end?.closest(CHAT) !== chat) return null;
-  const agentId = agentForChat(chat);
+  if (!start || !end) return null;
   const rects = Array.from(range.getClientRects()).filter((item) => item.width || item.height);
   const rect = rects.length ? rects[rects.length - 1] : range.getBoundingClientRect();
-  return agentId && (rect.width || rect.height) ? { text, markdown: selectionMarkdown(start, text), agentId, rect, anchor: start, source: captureSource(range as unknown as Range, text) } : null;
+  if (!rect.width && !rect.height) return null;
+
+  const note = start.closest(NOTE_MARKDOWN);
+  if (note) {
+    if (end.closest(NOTE_MARKDOWN) !== note || !client.composers({ focused: true }).length) return null;
+    return { kind: "note", text, markdown: selectionMarkdown(start, text), rect, anchor: start };
+  }
+
+  const chat = start.closest(CHAT);
+  if (!chat || end.closest(CHAT) !== chat) return null;
+  const agentId = agentForChat(chat);
+  return agentId ? { kind: "chat", text, markdown: selectionMarkdown(start, text), agentId, rect, anchor: start, source: captureSource(range as unknown as Range, text) } : null;
 }
 
 type Rgba = [number, number, number, number];
 function parseColor(value: string): Rgba | null {
+  const hex = /^#([\da-f]{6})$/i.exec(value.trim())?.[1];
+  if (hex) {
+    const color = Number.parseInt(hex, 16);
+    return [(color >> 16) & 255, (color >> 8) & 255, color & 255, 1];
+  }
   const match = value.match(/rgba?\(([^)]+)\)/);
   if (!match) return null;
   const parts = match[1].split(/[\s,/]+/).filter(Boolean).map(Number);
   return parts.length < 3 || parts.some(Number.isNaN) ? null : [parts[0], parts[1], parts[2], parts[3] ?? 1];
 }
-const css = ([r, g, b]: Rgba, alpha = 1) => `rgba(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)}, ${alpha})`;
+const css = ([r, g, b]: Rgba) => `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`;
 const mix = (a: Rgba, b: Rgba, amount: number): Rgba => [a[0] + (b[0] - a[0]) * amount, a[1] + (b[1] - a[1]) * amount, a[2] + (b[2] - a[2]) * amount, 1];
 const luminance = ([r, g, b]: Rgba) => (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
 
 function applyPalette(host: ElementLike, anchor: ElementLike): void {
   const style = window.getComputedStyle(anchor);
-  const candidate: Rgba = parseColor(style.color) ?? [220, 220, 220, 1];
-  let background: Rgba | null = null;
+  const themeColor = (name: string) => parseColor(style.getPropertyValue(`--colors-${name}`));
+  const candidate: Rgba = themeColor("foreground") ?? parseColor(style.color) ?? [220, 220, 220, 1];
+  let background = themeColor("surface0");
   for (let node: ElementLike | null = anchor; node && !background; node = node.parentElement) {
     const color = parseColor(window.getComputedStyle(node).backgroundColor);
     if (color && color[3] > 0.95) background = color;
@@ -228,31 +248,40 @@ function applyPalette(host: ElementLike, anchor: ElementLike): void {
   const contrast = (a: Rgba, b: Rgba) => { const first = relativeLuminance(a), second = relativeLuminance(b); return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05); };
   const black: Rgba = [0, 0, 0, 1], white: Rgba = [255, 255, 255, 1];
   const neutral = (surface: Rgba) => contrast(black, surface) >= contrast(white, surface) ? black : white;
-  let foreground = candidate[3] > 0.95 && contrast(candidate, background) >= 4.5 ? candidate : neutral(background);
+  const foreground = candidate[3] > 0.95 && contrast(candidate, background) >= 4.5 ? candidate : neutral(background);
   const dark = luminance(background) < 0.5;
-  let surface = mix(background, foreground, dark ? 0.07 : 0.025);
-  if (contrast(foreground, surface) < 4.5) {
-    foreground = neutral(background);
-    surface = mix(background, foreground, dark ? 0.07 : 0.025);
-    if (contrast(foreground, surface) < 4.5) surface = background;
-  }
+  const muted = themeColor("foreground-muted") ?? mix(background, foreground, 0.65);
+  const border = themeColor("border") ?? mix(background, foreground, dark ? 0.09 : 0.1);
+  const hover = themeColor("surface2") ?? mix(background, foreground, 0.09);
   for (const [name, value] of [
-    ["--pq-fg", css(foreground)], ["--pq-scheme", neutral(surface) === white ? "dark" : "light"],
-    ["--pq-border", css(foreground, dark ? 0.16 : 0.14)], ["--pq-hover", css(foreground, 0.09)],
-    ["--pq-bg", css(surface)], ["--pq-shadow", dark ? "0 12px 32px rgba(0, 0, 0, 0.5)" : "0 12px 32px rgba(0, 0, 0, 0.16)"],
+    ["--pq-fg", css(foreground)], ["--pq-icon", css(muted)], ["--pq-bg", css(background)],
+    ["--pq-scheme", dark ? "dark" : "light"], ["--pq-ring", css(themeColor("accent") ?? foreground)],
+    ["--pq-edge", css(mix(border, foreground, dark ? 0.2 : 0.05))],
+    ["--pq-hover", css(hover)], ["--pq-pressed", css(mix(hover, muted, 0.14))],
+    ["--pq-shadow", `0 1px 2px rgba(0, 0, 0, ${dark ? 0.18 : 0.06})`],
+    ["--pq-shadow-hover", `0 2px 6px rgba(0, 0, 0, ${dark ? 0.38 : 0.14})`],
     ["--pq-font", style.fontFamily || "system-ui, sans-serif"],
   ]) host.style.setProperty(name, value);
 }
 
+const ADD_TO_NOTE_ICON = "M12 20H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v6M4 8h4m-4 4h4m-4 4h4m6 1h6m-3-3v6";
+const ADD_TO_CHAT_ICON = "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2zM12 7v6m-3-3h6";
+
 const SELECTION_STYLE = `
 :host{all:initial}*{box-sizing:border-box}
-.panel{font-family:var(--pq-font);font-size:13px;line-height:18px;color:var(--pq-fg);background:var(--pq-bg);color-scheme:var(--pq-scheme);border:1px solid var(--pq-border);border-radius:10px;box-shadow:var(--pq-shadow);user-select:none;-webkit-user-select:none}
-.bar{display:flex;align-items:center;gap:2px;padding:3px;max-width:calc(100vw - 16px)}
-button{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;min-width:0;margin:0;padding:5px 9px;border:0;border-radius:7px;background:transparent;color:inherit;font:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
-button:hover:not(:disabled){background:var(--pq-hover)}button:focus-visible{outline:2px solid var(--pq-fg);outline-offset:1px}
+.panel{font:500 12px/16px var(--paseo-ui-font,var(--pq-font));color:var(--pq-fg);background:var(--pq-bg);color-scheme:var(--pq-scheme);border-radius:8px;box-shadow:0 0 0 0.5px var(--pq-edge),var(--pq-shadow);user-select:none;-webkit-user-select:none}
+@media (hover:hover){.panel:hover{box-shadow:0 0 0 0.5px var(--pq-edge),var(--pq-shadow-hover)}}
+.bar{display:flex;align-items:center;padding:2px;max-width:calc(100vw - 16px)}
+button{appearance:none;display:inline-flex;align-items:center;gap:6px;min-width:0;height:24px;margin:0;padding:0 10px 0 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;cursor:pointer}
+button span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button svg{width:14px;height:14px;flex:none;color:var(--pq-icon);fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+button:hover:not(:disabled){background:var(--pq-hover)}
+button:active:not(:disabled){background:var(--pq-pressed)}
+button:focus-visible{outline:2px solid var(--pq-ring);outline-offset:-2px}
+@media (prefers-reduced-motion:no-preference){.panel{transition:box-shadow 140ms ease-out}button{transition:background-color 100ms ease-out}}
 `;
 
-async function saveSelection(client: PluginClientContext, capture: Capture): Promise<boolean> {
+async function saveSelection(client: PluginClientContext, capture: ChatCapture): Promise<boolean> {
   const handle = client.paseo.agents.ref(capture.agentId);
   const agent = handle.current() ?? (await handle.refresh())?.agent;
   if (!agent) throw new Error("找不到选文所属的对话，未保存笔记。");
@@ -283,7 +312,7 @@ async function saveSelection(client: PluginClientContext, capture: Capture): Pro
   const now = new Date().toISOString();
   const title = capture.text.trim().split(/\r?\n/).find((line) => line.trim())?.trim().slice(0, 80) || "对话笔记";
   const note: Note = {
-    id: newId(), title, content: markdown, original: markdown, source: capture.source, origin, folderId: null, tags: [],
+    id: newId(), title, content: markdown, original: markdown, source: capture.source, origin, folderId: null, tags: [], lifecycle: { status: "active" },
     agentId: capture.agentId, agentTitle: agent.title ?? "对话",
     workspaceId: origin.workspaceId, workspaceName: origin.workspaceName,
     projectId: origin.projectId, projectName: origin.projectName,
@@ -297,11 +326,13 @@ export function installSelectionButton(client: PluginClientContext): () => void 
   if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
   const host = document.createElement("div");
   host.setAttribute("data-paseo-notes-selection", "");
-  for (const [key, value] of [["position", "fixed"], ["top", "0"], ["left", "0"], ["z-index", "2147483000"], ["display", "none"], ["margin", "0"], ["padding", "0"]]) host.style.setProperty(key, value, "important");
+  for (const [key, value] of [["position", "fixed"], ["top", "0"], ["left", "0"], ["z-index", "2147483000"], ["display", "none"], ["margin", "0"], ["padding", "0"], ["background", "none"], ["border", "0"]]) host.style.setProperty(key, value, "important");
   const shadow = host.attachShadow({ mode: "open" });
-  shadow.innerHTML = `<style>${SELECTION_STYLE}</style><div class="panel"><div class="bar" role="toolbar"><button type="button" aria-label="将选中内容添加到笔记">添加到笔记</button></div></div>`;
+  shadow.innerHTML = `<style>${SELECTION_STYLE}</style><div class="panel"><div class="bar" role="toolbar"><button type="button" aria-label="将选中内容添加到笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ADD_TO_NOTE_ICON}"/></svg><span>添加到笔记</span></button></div></div>`;
   const panel = shadow.querySelector(".panel")!;
   const button = shadow.querySelector("button")!;
+  const icon = shadow.querySelector("button path")!;
+  const label = shadow.querySelector("button span")!;
   document.body.appendChild(host);
   let current: Capture | null = null;
   let timer = 0;
@@ -309,10 +340,14 @@ export function installSelectionButton(client: PluginClientContext): () => void 
   const hide = () => { current = null; host.style.setProperty("display", "none", "important"); };
   const show = () => {
     if (pending) return;
-    current = selection();
+    current = selection(client);
     if (!current) { hide(); return; }
     applyPalette(host, current.anchor);
-    button.textContent = "添加到笔记"; button.setAttribute("title", "");
+    const fromNote = current.kind === "note";
+    icon.setAttribute("d", fromNote ? ADD_TO_CHAT_ICON : ADD_TO_NOTE_ICON);
+    label.textContent = fromNote ? "添加到当前对话" : "添加到笔记";
+    button.setAttribute("aria-label", fromNote ? "将选中内容添加到当前对话" : "将选中内容添加到笔记");
+    button.setAttribute("title", "");
     host.style.setProperty("display", "block", "important");
     const width = panel.offsetWidth, height = panel.offsetHeight, gap = 8;
     const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), Math.max(min, max));
@@ -322,7 +357,11 @@ export function installSelectionButton(client: PluginClientContext): () => void 
     host.style.setProperty("left", `${Math.round(left)}px`, "important");
     host.style.setProperty("top", `${Math.round(clamp(top, gap, window.innerHeight - height - gap))}px`, "important");
   };
-  const schedule = () => { window.clearTimeout(timer); timer = window.setTimeout(show, 10); };
+  const schedule = () => {
+    if (pending) return;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(show, 10);
+  };
   const down = (event: EventLike) => {
     if (host.contains(event.target)) event.preventDefault();
     else if (!pending) hide();
@@ -330,15 +369,27 @@ export function installSelectionButton(client: PluginClientContext): () => void 
   const click = (event: EventLike) => {
     event.preventDefault(); event.stopPropagation();
     if (!current || pending) return;
+    if (current.kind === "note") {
+      const [composer] = client.composers({ focused: true });
+      if (!composer) { hide(); return; }
+      const prompt = composer.prompt;
+      const separator = !prompt || prompt.endsWith("\n\n") ? "" : prompt.endsWith("\n") ? "\n" : "\n\n";
+      const next = prompt + separator + current.markdown.trim();
+      composer.setPrompt(next);
+      hide();
+      void composer.focus({ selection: { start: next.length, end: next.length } }).catch(() => {});
+      return;
+    }
     pending = true;
-    button.textContent = "正在保存…";
+    window.clearTimeout(timer);
+    label.textContent = "正在保存…";
     void saveSelection(client, current).then((formatUnknown) => {
-      button.textContent = formatUnknown ? "✓ 已保存（格式未识别）" : "✓ 已添加到笔记";
+      label.textContent = formatUnknown ? "✓ 已保存（格式未识别）" : "✓ 已添加到笔记";
       timer = window.setTimeout(() => { pending = false; hide(); }, 1300);
     }, (error: unknown) => {
       pending = false;
-      button.textContent = `保存失败：${error instanceof Error ? error.message : String(error)}`;
-      button.setAttribute("title", button.textContent);
+      label.textContent = `保存失败：${error instanceof Error ? error.message : String(error)}`;
+      button.setAttribute("title", label.textContent);
     });
   };
   const up = (event: EventLike) => { if (!host.contains(event.target)) schedule(); };

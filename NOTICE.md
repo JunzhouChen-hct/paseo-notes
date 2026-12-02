@@ -1,7 +1,8 @@
 # Third-party notices
 
-The filter menu layout, project identity colors and icon generation are adapted
-from Better Paseo (https://github.com/RoundRedDot/better-paseo), licensed under MIT:
+The selection toolbar styling, filter menu layout, project identity colors and
+icon generation are adapted from Better Paseo
+(https://github.com/RoundRedDot/better-paseo), licensed under MIT:
 
 MIT License
 
