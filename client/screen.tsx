@@ -337,7 +337,7 @@ function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }
         </View>
         <NoteFilters theme={theme} hostId={host.id} projects={catalog.projects} workspaces={catalog.workspaces} notes={areaNotes} projectIds={projectFilters} workspaceIds={workspaceFilters} tagIds={tagFilters} onProjectsChange={setProjectFilters} onWorkspacesChange={setWorkspaceFilters} onTagsChange={setTagFilters} />
         <Text style={muted}>{shown.length} 条笔记</Text>
-        <NoteTree key={area} theme={theme} tree={tree} collapsed={collapsed} selectedId={selectedId} dragging={dragging} manageFolders={activeArea} menuActions={trashArea ? noteActions : [copyAction, ...noteActions]}
+        <NoteTree key={area} theme={theme} tree={tree} collapsed={collapsed} selectedId={selectedId} dragging={dragging} manageFolders={activeArea} dragNotes={!trashArea} menuActions={trashArea ? noteActions : [copyAction, ...noteActions]}
           onDragStart={startDrag} onCanDrop={(folderId) => !!draggingRef.current && draggingRef.current.folderId !== folderId} onDrop={(folderId) => void moveNote(folderId)} onDragEnd={endDrag}
           onToggle={(id) => setCollapsed((value) => { const next = new Set(value); if (next.has(id)) next.delete(id); else next.add(id); return next; })}
           onOpen={(note) => { originalTicket.current++; setOriginalLoading(false); setOriginalPreview(null); setSelectedId(note.id); setShowOriginal(false); setNoteToDelete(null); setError(""); setMode("view"); }}

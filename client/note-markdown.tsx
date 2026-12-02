@@ -6,7 +6,7 @@ import { revealFileRpc } from "../shared/file-link";
 import { interactiveMarkdown, type MarkdownPiece, type MarkdownTask } from "../shared/markdown-tasks";
 import { installFileLinks } from "./file-link";
 import { InlineIcon } from "./icon-button";
-import { installMarkdownMath, NOTE_SELECTION_ROOT, prepareMarkdownMath } from "./web";
+import { installMarkdownMath, NOTE_CONTENT_ROOT, NOTE_SELECTION_ROOT, prepareMarkdownMath } from "./web";
 
 type TaskControls = { colors: PluginScreenProps["theme"]["colors"]; disabled: boolean; toggle(task: MarkdownTask): void };
 type Props = { value: string; agentId: string | null; workspaceId: string | null; style?: StyleProp<ViewStyle>; accessibilityLabel?: string; allowAddToChat?: boolean; tasks?: TaskControls };
@@ -53,7 +53,7 @@ export function NoteMarkdown({ value, agentId, workspaceId, style, accessibility
         .catch((error: unknown) => toast.error(`无法打开资源管理器：${error instanceof Error ? error.message : String(error)}`));
     });
   }, [agentId, workspaceId, reveal, toast]);
-  return <View ref={root} style={style} accessibilityLabel={accessibilityLabel} testID={allowAddToChat && value ? NOTE_SELECTION_ROOT : undefined}>
+  return <View ref={root} style={style} accessibilityLabel={accessibilityLabel} testID={value ? (allowAddToChat ? NOTE_SELECTION_ROOT : NOTE_CONTENT_ROOT) : undefined}>
     {tasks && pieces ? <View style={{ gap: 8 }}><RenderMarkdownPieces pieces={pieces} controls={tasks} /></View> : <MathMarkdown value={value || "空笔记"} />}
   </View>;
 }

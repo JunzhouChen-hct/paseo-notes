@@ -15,6 +15,7 @@ type Props = {
   selectedId: string | null;
   dragging: Note | null;
   manageFolders: boolean;
+  dragNotes: boolean;
   menuActions: readonly NoteMenuAction[];
   onDragStart(id: string): boolean;
   onCanDrop(folderId: string | null): boolean;
@@ -28,7 +29,7 @@ type Props = {
   onDelete(folder: Folder): void;
 };
 
-export function NoteTree({ theme, tree, collapsed, selectedId, dragging, manageFolders, menuActions, onDragStart, onCanDrop, onDrop, onDragEnd, onToggle, onOpen, onNewNote, onCreate, onRename, onDelete }: Props) {
+export function NoteTree({ theme, tree, collapsed, selectedId, dragging, manageFolders, dragNotes, menuActions, onDragStart, onCanDrop, onDrop, onDragEnd, onToggle, onOpen, onNewNote, onCreate, onRename, onDelete }: Props) {
   const c = theme.colors;
   const { width, height } = useWindowDimensions();
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
@@ -40,15 +41,18 @@ export function NoteTree({ theme, tree, collapsed, selectedId, dragging, manageF
   useEffect(() => installNoteContextMenu(root.current, (id, x, y) => setMenu({ id, x, y })), []);
   const dragCallbacks = useRef({ start: onDragStart, canDrop: onCanDrop, hover: setDropTarget, drop: onDrop, end: onDragEnd });
   dragCallbacks.current = { start: onDragStart, canDrop: onCanDrop, hover: setDropTarget, drop: onDrop, end: onDragEnd };
-  useEffect(() => manageFolders ? installNoteTreeDrag(root.current, {
-    start: (id) => dragCallbacks.current.start(id),
-    canDrop: (id) => dragCallbacks.current.canDrop(id),
-    hover: (id) => dragCallbacks.current.hover(id),
-    drop: (id) => dragCallbacks.current.drop(id),
-    end: () => dragCallbacks.current.end(),
-  }) : undefined, [manageFolders]);
+  useEffect(() => {
+    if (!dragNotes) return;
+    return installNoteTreeDrag(root.current, manageFolders ? {
+      start: (id) => dragCallbacks.current.start(id),
+      canDrop: (id) => dragCallbacks.current.canDrop(id),
+      hover: (id) => dragCallbacks.current.hover(id),
+      drop: (id) => dragCallbacks.current.drop(id),
+      end: () => dragCallbacks.current.end(),
+    } : undefined);
+  }, [dragNotes, manageFolders]);
   const canHover = supportsHover();
-  const noteRow = (note: Note, depth: number) => <Pressable key={note.id} ref={manageFolders ? makeNoteDraggable : undefined} testID={`${NOTE_ROW_PREFIX}${note.id}`} accessibilityRole="button" accessibilityLabel={`打开笔记 ${note.title}`} accessibilityState={{ selected: selectedId === note.id }} onHoverIn={() => setHoveredNote(note.id)} onHoverOut={() => setHoveredNote(null)} onPress={() => onOpen(note)} style={({ pressed }) => ({ minHeight: 36, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: depth * 20 + 28, paddingRight: 8, borderRadius: 6, backgroundColor: pressed || selectedId === note.id || hoveredNote === note.id ? c.surface1 : "transparent", opacity: dragging?.id === note.id ? 0.65 : 1 })}>
+  const noteRow = (note: Note, depth: number) => <Pressable key={note.id} ref={dragNotes ? makeNoteDraggable : undefined} testID={`${NOTE_ROW_PREFIX}${note.id}`} accessibilityRole="button" accessibilityLabel={`打开笔记 ${note.title}`} accessibilityState={{ selected: selectedId === note.id }} onHoverIn={() => setHoveredNote(note.id)} onHoverOut={() => setHoveredNote(null)} onPress={() => onOpen(note)} style={({ pressed }) => ({ minHeight: 36, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: depth * 20 + 28, paddingRight: 8, borderRadius: 6, backgroundColor: pressed || selectedId === note.id || hoveredNote === note.id ? c.surface1 : "transparent", opacity: dragging?.id === note.id ? 0.65 : 1 })}>
     <InlineIcon name="FileText" size={15} box={18} color={c.foregroundMuted} /><Text numberOfLines={1} style={{ includeFontPadding: false, flex: 1, minWidth: 0, fontSize: 14, lineHeight: 20, color: c.foreground }}>{note.title}</Text>
   </Pressable>;
   const folderRow = (node: FolderNode, depth: number): React.ReactNode => {

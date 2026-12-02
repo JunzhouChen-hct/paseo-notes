@@ -9,7 +9,7 @@ import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginScreenProps } from "@getpaseo/plugin/client";
 import { formulaAt, markdownMath, noteMarkdownParser, type MarkdownFormula } from "../shared/markdown-math";
 import { taskMarkerOffset } from "../shared/markdown-tasks";
-import { notesRpc, workspaceStatusRpc, type Note } from "../shared/notes";
+import { noteCode, notesRpc, workspaceStatusRpc, type Note } from "../shared/notes";
 import { captureSource } from "./locator";
 import { markdownFromSelection, recoverSelectionMarkdown } from "./markdown-source";
 import { newId, saveChange } from "./store";
@@ -42,11 +42,11 @@ interface ElementLike extends NodeLike {
 interface ShadowLike { innerHTML: string; querySelector(selector: string): ElementLike | null }
 interface CopyEventLike { defaultPrevented: boolean }
 interface TransferLike { getData(type: string): string }
-interface DragTransferLike { effectAllowed: string; dropEffect: string; setData(type: string, value: string): void }
-interface DragEventLike extends EventLike { relatedTarget: NodeLike | null; dataTransfer: DragTransferLike | null }
+interface DragTransferLike extends TransferLike { readonly types: readonly string[]; effectAllowed: string; dropEffect: string; setData(type: string, value: string): void }
+interface DragEventLike extends EventLike { relatedTarget: NodeLike | null; dataTransfer: DragTransferLike | null; stopImmediatePropagation(): void }
 declare const DataTransfer: { new(): TransferLike };
 declare const ClipboardEvent: { new(type: string, options: { bubbles: boolean; cancelable: boolean; clipboardData: TransferLike }): CopyEventLike };
-interface RangeLike { startContainer: NodeLike; endContainer: NodeLike; getClientRects(): ArrayLike<Rect>; getBoundingClientRect(): Rect }
+interface RangeLike { startContainer: NodeLike; endContainer: NodeLike; intersectsNode(node: NodeLike): boolean; getClientRects(): ArrayLike<Rect>; getBoundingClientRect(): Rect }
 interface SelectionLike { isCollapsed: boolean; rangeCount: number; toString(): string; getRangeAt(index: number): RangeLike }
 declare const document: {
   body: ElementLike;
@@ -72,7 +72,12 @@ const TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
 const TAB_PREFIX = "workspace-tab-agent_";
 export const NOTE_ROW_PREFIX = "notes-note-";
 export const NOTE_SELECTION_ROOT = "notes-explorer-markdown";
+export const NOTE_CONTENT_ROOT = "notes-markdown-content";
 const NOTE_MARKDOWN = `[data-testid="${NOTE_SELECTION_ROOT}"]`;
+const NOTE_CONTENT = `${NOTE_MARKDOWN}, [data-testid="${NOTE_CONTENT_ROOT}"]`;
+const COMPOSER_INPUT = "textarea[data-composer-input]:not(:disabled):not([readonly])";
+const NOTE_ROW_DRAG = "application/x-paseo-note";
+const NOTE_TEXT_DRAG = "application/x-paseo-note-selection";
 
 type MarkdownBlockFormat = "bullet-list" | "ordered-list" | "task" | { heading: 1 | 2 | 3 | 4 | 5 | 6 };
 export type MarkdownFormat = "bold" | "italic" | MarkdownBlockFormat;
@@ -446,7 +451,7 @@ export function installNoteContextMenu(node: unknown, open: (id: string, x: numb
   return () => root.removeEventListener("contextmenu", contextMenu);
 }
 
-export function installNoteTreeDrag(node: unknown, callbacks: {
+export function installNoteTreeDrag(node: unknown, callbacks?: {
   start(id: string): boolean;
   canDrop(folderId: string | null): boolean;
   hover(folderId: string | null | undefined): void;
@@ -458,7 +463,7 @@ export function installNoteTreeDrag(node: unknown, callbacks: {
   const folderPrefix = "notes-folder-";
   let dragging = false, source: ElementLike | null = null;
   const end = () => {
-    if (!dragging) return;
+    if (!dragging || !callbacks) return;
     dragging = false;
     source?.removeEventListener("dragend", end); source = null;
     callbacks.hover(undefined); callbacks.end();
@@ -472,14 +477,19 @@ export function installNoteTreeDrag(node: unknown, callbacks: {
   const start = (event: EventLike) => {
     const target = event.target && element(event.target)?.closest(`[data-testid^="${NOTE_ROW_PREFIX}"]`);
     const id = target?.getAttribute("data-testid")?.slice(NOTE_ROW_PREFIX.length);
-    if (!target || !root.contains(target) || !id || !callbacks.start(id)) { event.preventDefault(); return; }
-    dragging = true;
-    source = target; source.addEventListener("dragend", end);
     const transfer = (event as DragEventLike).dataTransfer;
-    if (transfer) { transfer.effectAllowed = "move"; transfer.setData("application/x-paseo-note", id); }
+    if (!target || !root.contains(target) || !id) return;
+    if (!transfer || (callbacks && !callbacks.start(id))) { event.preventDefault(); return; }
+    if (callbacks) {
+      dragging = true;
+      source = target; source.addEventListener("dragend", end);
+    }
+    transfer.effectAllowed = callbacks ? "copyMove" : "copy";
+    transfer.setData(NOTE_ROW_DRAG, id);
+    transfer.setData("text/plain", noteCode(id));
   };
   const over = (event: EventLike) => {
-    if (!dragging) return;
+    if (!dragging || !callbacks) return;
     const target = targetFolder(event);
     if (!target || !callbacks.canDrop(target.id)) { callbacks.hover(undefined); return; }
     event.preventDefault();
@@ -488,12 +498,12 @@ export function installNoteTreeDrag(node: unknown, callbacks: {
     callbacks.hover(target.id);
   };
   const leave = (event: EventLike) => {
-    if (!dragging) return;
+    if (!dragging || !callbacks) return;
     const target = targetFolder(event);
     if (target && !target.node.contains((event as DragEventLike).relatedTarget)) callbacks.hover(undefined);
   };
   const drop = (event: EventLike) => {
-    if (!dragging) return;
+    if (!dragging || !callbacks) return;
     const target = targetFolder(event);
     if (!target || !callbacks.canDrop(target.id)) return;
     event.preventDefault(); event.stopPropagation();
@@ -505,6 +515,64 @@ export function installNoteTreeDrag(node: unknown, callbacks: {
     for (const [name, handler] of [["dragstart", start], ["dragenter", over], ["dragover", over], ["dragleave", leave], ["drop", drop], ["dragend", end]] as const) root.removeEventListener(name, handler);
     end();
   };
+}
+
+export function installNoteComposerDrop(): () => void {
+  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
+
+  const startSelection = (event: EventLike) => {
+    const transfer = (event as DragEventLike).dataTransfer;
+    const target = event.target;
+    if (!transfer || !target || transfer.types.includes("text/uri-list")) return;
+    const note = element(target)?.closest(NOTE_CONTENT);
+    const selected = note && window.getSelection();
+    if (!note || !selected || selected.isCollapsed || selected.rangeCount !== 1) return;
+    const range = selected.getRangeAt(0);
+    if (!note.contains(range.startContainer) || !note.contains(range.endContainer) || !range.intersectsNode(target)) return;
+    const text = selected.toString();
+    if (!text.trim()) return;
+    transfer.effectAllowed = "copy";
+    transfer.setData(NOTE_TEXT_DRAG, text);
+    transfer.setData("text/plain", text);
+  };
+
+  const targetComposer = (event: EventLike) => {
+    const drag = event as DragEventLike;
+    const transfer = drag.dataTransfer;
+    const target = event.target && element(event.target)?.closest(COMPOSER_INPUT);
+    if (!target || !transfer || (!transfer.types.includes(NOTE_ROW_DRAG) && !transfer.types.includes(NOTE_TEXT_DRAG))) return null;
+    return { drag, field: target as unknown as HTMLTextAreaElement, transfer };
+  };
+
+  const over = (event: EventLike) => {
+    const target = targetComposer(event);
+    if (!target) return;
+    event.preventDefault();
+    target.drag.stopImmediatePropagation();
+    target.transfer.dropEffect = "copy";
+  };
+  const leave = (event: EventLike) => { targetComposer(event)?.drag.stopImmediatePropagation(); };
+  const drop = (event: EventLike) => {
+    const target = targetComposer(event);
+    if (!target) return;
+    const { drag, field, transfer } = target;
+    const id = transfer.getData(NOTE_ROW_DRAG);
+    const text = id ? noteCode(id) : transfer.getData(NOTE_TEXT_DRAG);
+    if (!text) return;
+    event.preventDefault();
+    drag.stopImmediatePropagation();
+    field.focus();
+    const { selectionStart: start, selectionEnd: end, value } = field;
+    const before = id && start > 0 && /\S/.test(value[start - 1]) ? " " : "";
+    const after = id && end < value.length && /\S/.test(value[end]) ? " " : "";
+    const insert = before + text + after;
+    field.setRangeText(insert, start, end, "end");
+    field.dispatchEvent(new field.ownerDocument.defaultView!.InputEvent("input", { bubbles: true, inputType: "insertFromDrop", data: insert }));
+  };
+  // 在宿主的附件拖放处理器接收事件前处理笔记。
+  const listeners = [["dragstart", startSelection], ["dragenter", over], ["dragover", over], ["dragleave", leave], ["drop", drop]] as const;
+  for (const [name, handler] of listeners) document.addEventListener(name, handler, true);
+  return () => { for (const [name, handler] of listeners) document.removeEventListener(name, handler, true); };
 }
 
 function element(node: NodeLike): ElementLike | null {
