@@ -390,9 +390,9 @@ export function mountMarkdownEditor(node: unknown, value: string, colors: Markdo
         EditorView.theme({
           "&": { width: "100%", color: colors.foreground, backgroundColor: colors.surface1 },
           "&.cm-focused": { outline: "none" },
-          ".cm-content": { fontFamily: "system-ui, sans-serif", lineHeight: "1.65", padding: "4px 0" },
+          ".cm-content": { caretColor: colors.accent, fontFamily: "system-ui, sans-serif", lineHeight: "1.65", padding: "4px 0" },
           ".cm-line": { padding: "0" },
-          ".cm-cursor": { borderLeftColor: colors.foreground },
+          ".cm-cursor": { borderLeftColor: colors.accent },
           ".notes-md-heading-1": { fontSize: "1.65em", fontWeight: "700" },
           ".notes-md-heading-2": { fontSize: "1.4em", fontWeight: "700" },
           ".notes-md-heading-3": { fontSize: "1.25em", fontWeight: "650" },

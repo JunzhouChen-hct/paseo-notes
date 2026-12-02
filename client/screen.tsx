@@ -4,7 +4,7 @@ import { usePaseo, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { copyText, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ScrollView, Text, TextInput, View } from "react-native";
+import { Platform, ScrollView, Text, TextInput, View } from "react-native";
 import { normalizeTags, noteCode, noteLifecycleActions, notesRpc, notesTimeRpc, notesWatch, trashExpiresAt, trashRetentionDays, workspaceStatusRpc, type Folder, type Note, type NoteArea, type NoteChange, type NoteLifecycleAction, type Notes } from "../shared/notes";
 import { NoteFilters, type Project, type Workspace } from "./filters";
 import { FolderPicker } from "./folder-picker";
@@ -404,7 +404,7 @@ function NotesHostScreen({ theme, layout, navigation, host, inExplorer = false }
             </View>
           </View>
           {draftEditor === "rendered" ? <MarkdownEditor theme={theme} value={draft.content} onChange={(content) => setDraft((value) => ({ ...value, content }))} minHeight={compact ? 180 : 260} disabled={saving} />
-            : <TextInput accessibilityLabel="笔记内容" value={draft.content} onChangeText={(content) => setDraft((value) => ({ ...value, content }))} placeholder="输入 Markdown 或普通文本" placeholderTextColor={c.foregroundMuted} multiline editable={!saving} textAlignVertical="top" style={[field, { minHeight: compact ? 180 : 260, flexGrow: 1, fontFamily: "monospace" }]} />}
+            : <TextInput accessibilityLabel="笔记内容" value={draft.content} onChangeText={(content) => setDraft((value) => ({ ...value, content }))} placeholder="输入 Markdown 或普通文本" placeholderTextColor={c.foregroundMuted} multiline editable={!saving} textAlignVertical="top" style={[field, { minHeight: compact ? 180 : 260, flexGrow: 1, fontFamily: "monospace", ...(Platform.OS === "web" && { caretColor: c.accent }) }]} />}
         </View>
         <View style={{ gap: 8, zIndex: 20 }}>
           <Text style={muted}>关联项目和工作区</Text>
